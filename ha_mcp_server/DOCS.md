@@ -135,7 +135,12 @@ zone the Supervisor passes in for the moment, logs a warning, and keeps asking u
 Home Assistant answers.
 
 It matters because relative questions are turned into absolute timestamps here, and
-every history, logbook and statistics answer is printed in this zone. Asking
+every time in an answer is shown in this zone: Home Assistant returns times in UTC
+(`last_changed`, a logbook entry, a trace, a backup), and the add-on converts each of
+them to local time with its offset, `2026-12-02T12:03:28+01:00` rather than
+`2026-12-02T11:03:28+00:00`. The moment is the same; only the clock it is read on
+differs. Files, configurations, dashboards and rendered templates are returned exactly
+as they are, because what is read there may be written back. Asking
 for "the last 24 hours" of history on an installation that is not on UTC, with the
 wrong time zone configured, silently shifts every answer by the offset.
 

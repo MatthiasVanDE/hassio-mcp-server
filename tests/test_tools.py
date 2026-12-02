@@ -406,6 +406,31 @@ def time_zone(m):
     m.TZ = tz
     check("history times are printed in that zone", m._local(1790000000.0), "2026-09-21 10:13:20")
 
+    m.TZ = m.ZoneInfo("Europe/Brussels")
+    check("a UTC instant is shown in local time, same moment",
+          m.localize("2026-12-02T11:03:28.123456+00:00"), "2026-12-02T12:03:28.123456+01:00")
+    check("Z is UTC too, and summer time is +2", m.localize("2026-07-01T10:00:00Z"), "2026-07-01T12:00:00+02:00")
+    check("nested in lists and dicts", m.localize({"a": [{"last_changed": "2026-12-02T23:30:00+00:00"}]}),
+          {"a": [{"last_changed": "2026-12-03T00:30:00+01:00"}]})
+    check("other offsets, dates and text are left alone",
+          [m.localize(v) for v in ("2026-12-02T12:00:00+01:00", "2026-12-02", "12:00",
+                                   "it was 2026-12-02T11:00:00+00:00", 5)],
+          ["2026-12-02T12:00:00+01:00", "2026-12-02", "12:00", "it was 2026-12-02T11:00:00+00:00", 5])
+    m.core = lambda method, path, *a, **k: {"status": 200, "body": {
+        "entity_id": "sensor.x", "state": "1", "last_changed": "2026-12-02T11:03:28+00:00"}}
+    out, _ = call(m, "ha_states", {"entity_id": "sensor.x"})
+    check("a tool answer comes back in local time", out["body"]["last_changed"]
+          if "body" in out else out["last_changed"], "2026-12-02T12:03:28+01:00")
+    m.core = lambda method, path, *a, **k: {"status": 200, "body": "2026-12-02T11:03:28+00:00"}
+    out, _ = call(m, "ha_template", {"template": "{{ utcnow() }}"})
+    check("but a rendered template is never rewritten", out["body"], "2026-12-02T11:03:28+00:00")
+
+    os.environ["TZ"] = "Europe/Brussels"
+    check("before Core is asked, the Supervisor's $TZ is used", str(m._supervisor_zone()[0]), "Europe/Brussels")
+    os.environ["TZ"] = "Nowhere/Atall"
+    check("and an unusable $TZ is UTC", m._supervisor_zone()[1], "UTC")
+    os.environ.pop("TZ", None)
+
 
 def main():
     m = load()

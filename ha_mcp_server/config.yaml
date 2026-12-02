@@ -7,7 +7,7 @@
 # Assistant machine itself, so it is always up and reachable from any device -- not
 # only from the one computer that happens to be running an MCP client.
 name: MCP Server (Home Assistant API)
-version: "2.2.1"
+version: "2.2.2"
 slug: ha_mcp_server
 description: >-
   Expose the full Home Assistant REST, WebSocket and Supervisor API as MCP tools over HTTP.
