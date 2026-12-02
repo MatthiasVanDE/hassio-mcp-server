@@ -130,8 +130,12 @@ of it.
 
 An IANA time zone name such as `Europe/Brussels`. Leave it empty — the add-on then
 asks Home Assistant which time zone it runs in, which is correct in nearly every case.
+If Home Assistant is still starting when the add-on starts, the add-on uses the time
+zone the Supervisor passes in for the moment, logs a warning, and keeps asking until
+Home Assistant answers.
 
-It matters because relative questions are turned into absolute timestamps here. Asking
+It matters because relative questions are turned into absolute timestamps here, and
+every history, logbook and statistics answer is printed in this zone. Asking
 for "the last 24 hours" of history on an installation that is not on UTC, with the
 wrong time zone configured, silently shifts every answer by the offset.
 
@@ -617,7 +621,8 @@ restarts it, but if this persists, check the core log with `ha_error_log` or the
 Supervisor UI.
 
 **History or logbook answers are shifted by a few hours.**
-The time zone is wrong. Check the `time zone:` line in the add-on log, and set the
+The time zone is wrong. Check the `time zone:` lines in the add-on log (before 2.2.1 a
+start while Home Assistant itself was restarting left the add-on on UTC), and set the
 `timezone` option explicitly if Home Assistant's own setting is not what you expect.
 
 **A response mentions a file in `/share/ha-mcp` that you cannot find.**

@@ -4,6 +4,19 @@ All notable changes to this add-on are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 2.2.1 — 2026-12-02
+
+### Fixed
+
+- **Timestamps an hour or two off after a restart at the wrong moment.** The add-on
+  starts with `startup: services`, often while Home Assistant Core is still booting and
+  answers 502. The time zone lookup then fell back to UTC without a warning and stayed
+  there until the next restart of the add-on, so every history, logbook and statistics
+  answer was shifted by the UTC offset. It now uses the time zone the Supervisor passes
+  in `$TZ` for the moment, logs a warning, and keeps asking Home Assistant (5 s, backing
+  off to once a minute) until it answers. An invalid `timezone` option is now reported in
+  the log instead of silently becoming UTC.
+
 ## 2.2.0 — 2026-09-28
 
 Eight new tools and a safety net under every change. The ideas come from comparing
