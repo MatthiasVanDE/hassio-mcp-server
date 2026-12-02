@@ -163,7 +163,7 @@ same bearer token.
 
 ```bash
 curl -s http://homeassistant.local:8099/health
-# {"status": "ok", "version": "2.2.0", "tools": 26}
+# {"status": "ok", "version": "2.2.1", "tools": 26}
 
 curl -s http://homeassistant.local:8099/mcp \
   -H "Authorization: Bearer YOUR_TOKEN" \

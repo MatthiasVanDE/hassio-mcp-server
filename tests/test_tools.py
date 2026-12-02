@@ -381,6 +381,32 @@ def catalogue(m):
           m.TOOLS["ha_config_delete"][0]["annotations"]["destructiveHint"], True)
 
 
+def time_zone(m):
+    print("time zone")
+    answers = {"status": 502, "body": "502: Bad Gateway"}
+    m.core = lambda method, path, *a, **k: answers
+    m.OPTIONS = {}
+    os.environ.pop("TZ", None)
+    tz, label, final = m.resolve_timezone()
+    check("Core still booting: UTC, and not final", (str(tz), final), ("UTC", False))
+    os.environ["TZ"] = "Europe/Brussels"
+    tz, label, final = m.resolve_timezone()
+    check("Core still booting: the Supervisor's $TZ, still not final", (str(tz), final),
+          ("Europe/Brussels", False))
+    os.environ.pop("TZ", None)
+    answers = {"status": 200, "body": {"time_zone": "Europe/Brussels"}}
+    tz, label, final = m.resolve_timezone()
+    check("Core answers: its time zone, final", (str(tz), final), ("Europe/Brussels", True))
+    m.OPTIONS = {"timezone": "Not/AZone"}
+    tz, label, final = m.resolve_timezone()
+    check("an invalid option falls through to Core", str(tz), "Europe/Brussels")
+    m.OPTIONS = {"timezone": "America/New_York"}
+    tz, label, final = m.resolve_timezone()
+    check("the option wins", (str(tz), final), ("America/New_York", True))
+    m.TZ = tz
+    check("history times are printed in that zone", m._local(1790000000.0), "2026-09-21 10:13:20")
+
+
 def main():
     m = load()
     m.TOKEN = "t"
@@ -390,7 +416,7 @@ def main():
         traces(m)
         dashboards(m)
     fresh = load()
-    for test in (search, history_and_logs, restart_guard, readonly, camera, catalogue):
+    for test in (time_zone, search, history_and_logs, restart_guard, readonly, camera, catalogue):
         m = load()
         m.SHARE = fresh.SHARE
         test(m)

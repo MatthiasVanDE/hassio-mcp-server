@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 SUPERVISOR = os.environ.get("SUPERVISOR_TOKEN", "")
 CORE_REST = "http://supervisor/core/api"
 CORE_WS = "ws://supervisor/core/websocket"
@@ -2080,20 +2080,52 @@ def resolve_timezone():
     """Take the time zone from the add-on options, else from Home Assistant itself.
 
     Relative questions ("the last 24 hours") are turned into absolute timestamps
-    here. Computing those in UTC on an installation that is not on UTC silently
-    shifts every history and logbook answer, so it is worth one API call.
+    here, and every history, logbook and statistics answer is printed in this zone.
+    Computing those in UTC on an installation that is not on UTC silently shifts
+    every one of them by an hour or two, so it is worth one API call.
+
+    Returns (zone, label, final). `final` is False when Home Assistant could not be
+    asked yet -- the add-on starts with `startup: services`, often while Core is
+    still booting and answers 502 -- and the answer is only a stand-in: the time
+    zone the Supervisor passes in $TZ, or UTC. The caller then keeps asking.
     """
     name = (OPTIONS.get("timezone") or "").strip()
-    source = "the add-on configuration"
-    if not name:
-        cfg = core("GET", "/config").get("body")
-        if isinstance(cfg, dict):
-            name = cfg.get("time_zone") or ""
-            source = "Home Assistant"
-    try:
-        return ZoneInfo(name), f"{name} (from {source})"
-    except Exception:
-        return timezone.utc, "UTC (no usable time zone found)"
+    if name:
+        try:
+            return ZoneInfo(name), f"{name} (from the add-on configuration)", True
+        except Exception:
+            log(f"the timezone option {name!r} is not a valid IANA name; ignoring it", "warning")
+    cfg = core("GET", "/config").get("body")
+    if isinstance(cfg, dict) and cfg.get("time_zone"):
+        try:
+            return ZoneInfo(cfg["time_zone"]), f"{cfg['time_zone']} (from Home Assistant)", True
+        except Exception:
+            pass
+    env = (os.environ.get("TZ") or "").strip()
+    if env:
+        try:
+            return ZoneInfo(env), f"{env} (from the Supervisor; Home Assistant not reachable yet)", False
+        except Exception:
+            pass
+    return timezone.utc, "UTC (Home Assistant not reachable yet)", False
+
+
+def _keep_resolving_timezone():
+    """Ask Home Assistant again until it answers, instead of staying on a guess for good.
+
+    Before this, a start during a Core restart left the add-on on UTC until its next
+    restart -- days, in practice -- and every timestamp it printed was an hour off.
+    """
+    global TZ, TZ_LABEL
+    delay = 5
+    while True:
+        threading.Event().wait(delay)
+        tz, label, final = resolve_timezone()
+        if final:
+            TZ, TZ_LABEL = tz, label
+            log(f"time zone: {TZ_LABEL}")
+            return
+        delay = min(delay * 2, 60)
 
 
 def resolve_token():
@@ -2146,8 +2178,10 @@ def main():
         log("-" * 78)
     ping = core("GET", "/")
     log(f"connection to Home Assistant: HTTP {ping.get('status')} {ping.get('body')}")
-    TZ, TZ_LABEL = resolve_timezone()
-    log(f"time zone: {TZ_LABEL}")
+    TZ, TZ_LABEL, tz_final = resolve_timezone()
+    log(f"time zone: {TZ_LABEL}", "info" if tz_final else "warning")
+    if not tz_final:
+        threading.Thread(target=_keep_resolving_timezone, daemon=True).start()
     HOST = guess_host()
     log(f"clients should connect to http://{HOST}:{PORT}/mcp")
     if READONLY_TOKEN:
