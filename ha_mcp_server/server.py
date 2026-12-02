@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 SUPERVISOR = os.environ.get("SUPERVISOR_TOKEN", "")
 CORE_REST = "http://supervisor/core/api"
 CORE_WS = "ws://supervisor/core/websocket"
@@ -62,10 +62,20 @@ TOKEN_SOURCE = ""
 READONLY_TOKEN = (OPTIONS.get("readonly_token") or "").strip()
 LEVELS = {"debug": 10, "info": 20, "warning": 30, "error": 40}
 LEVEL = LEVELS.get(OPTIONS.get("log_level", "info"), 20)
-# Replaced in main() by the time zone reported by Home Assistant. Until then UTC,
-# so that a log line written during start-up still carries a valid timestamp.
-TZ = timezone.utc
-TZ_LABEL = "UTC"
+
+
+def _supervisor_zone():
+    """The time zone the Supervisor passes every add-on in $TZ, or UTC without one."""
+    name = (os.environ.get("TZ") or "").strip()
+    try:
+        return (ZoneInfo(name), name) if name else (timezone.utc, "UTC")
+    except Exception:
+        return timezone.utc, "UTC"
+
+
+# Replaced in main() by the time zone reported by Home Assistant. Until then the one
+# the Supervisor passes in, so that even the first log line of a start is local time.
+TZ, TZ_LABEL = _supervisor_zone()
 # The address the add-on page tells clients to connect to; resolved once at start.
 HOST = "homeassistant.local"
 
@@ -272,6 +282,38 @@ def _when(value, default_hours):
         return datetime.now(TZ) - timedelta(hours=float(m.group(1)) * factor)
     dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
     return dt if dt.tzinfo else dt.replace(tzinfo=TZ)
+
+
+# A whole value that is an ISO 8601 instant in UTC, as Home Assistant hands them out:
+# last_changed, a logbook "when", a trace's start, a backup's date.
+_UTC_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]00:?00)")
+# Tools whose answer is someone's own text -- a file, a configuration, a dashboard, a
+# rendered template -- and may be written back as it was read: never rewritten.
+VERBATIM_TOOLS = {"ha_file", "ha_config_get", "ha_dashboard", "ha_template", "ha_download", "ha_camera"}
+
+
+def localize(value):
+    """Every UTC instant in an answer, shown in the local time zone with its offset.
+
+    Home Assistant stores and returns times in UTC. Read by a person, or by a model
+    reasoning about "what happened at three o'clock", that is an hour or two off
+    from the clock on the wall, and the mistake is easy to make and hard to spot.
+    The instant itself does not change: 2026-12-02T11:03:28+00:00 becomes
+    2026-12-02T12:03:28+01:00, which any ISO parser reads as the same moment.
+    """
+    if isinstance(value, str):
+        if TZ is timezone.utc or not _UTC_INSTANT.fullmatch(value):
+            return value
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return value
+        return dt.astimezone(TZ).isoformat()
+    if isinstance(value, dict):
+        return {k: localize(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [localize(v) for v in value]
+    return value
 
 
 def _local(ts):
@@ -1610,7 +1652,8 @@ INSTRUCTIONS = """This server is a Home Assistant installation, with full admini
 - Every overwrite or delete made through ha_config_save, ha_config_delete, ha_file and ha_dashboard keeps the
   previous version in /share/ha-mcp/backups (the path is in the answer), so a change can be undone.
 - After editing YAML, run ha_check_config before reloading or restarting.
-- Relative times are in the Home Assistant time zone."""
+- All times, in questions and in answers, are in the Home Assistant time zone. Timestamps
+  that Home Assistant returns in UTC are converted, keeping their offset (+01:00)."""
 
 
 # ---------------------------------------------------------------------- JSON-RPC
@@ -1650,6 +1693,8 @@ def handle_rpc(req, readonly=False):
             # A tool that returns something other than text (a camera image) says so.
             if isinstance(out, dict) and "__content__" in out:
                 return {"jsonrpc": "2.0", "id": rid, "result": {"content": out["__content__"], "isError": False}}
+            if name not in VERBATIM_TOOLS:
+                out = localize(out)
             txt = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, default=str)
             err = isinstance(out, dict) and bool(out.get("error"))
         except Exception as e:

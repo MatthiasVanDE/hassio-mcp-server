@@ -4,6 +4,23 @@ All notable changes to this add-on are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 2.2.2 — 2026-12-02
+
+### Changed
+
+- **Every time in an answer is local time.** Home Assistant returns times in UTC:
+  `last_changed` in `ha_states`, a logbook entry, the start of a trace, a backup's date,
+  anything from `ha_rest`, `ha_ws` or `ha_supervisor`. Each of them is now shown in the
+  configured time zone with its offset (`2026-12-02T12:03:28+01:00`), so an answer
+  reads like the clock on the wall, in winter and in summer time. The instant is
+  unchanged, so anything that parses ISO 8601 reads the same moment. Files,
+  configurations, dashboards and rendered templates are never rewritten.
+
+### Fixed
+
+- **The first lines of the log were in UTC.** Until Home Assistant had been asked, the
+  log used UTC; it now starts in the time zone the Supervisor passes in.
+
 ## 2.2.1 — 2026-12-02
 
 ### Fixed
