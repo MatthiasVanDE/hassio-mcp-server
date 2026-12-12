@@ -564,7 +564,7 @@ def plumbing(m):
 
     sent = []
 
-    async def ws_run(cmd):
+    async def ws_run(cmd, timeout=45):
         sent.append(cmd)
         return {}
     m._ws_run = ws_run

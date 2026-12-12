@@ -8,7 +8,7 @@
 
 ## How was it tested?
 
-- [ ] `python tests/test_transport.py` passes
+- [ ] `python tests/test_transport.py`, `tests/test_tools.py` and `tests/test_features.py` pass
 - [ ] Installed and run against a real Supervisor
 
 <!-- Which Home Assistant version and architecture did you test on? -->
