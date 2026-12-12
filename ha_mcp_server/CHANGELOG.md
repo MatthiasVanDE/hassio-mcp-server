@@ -4,6 +4,36 @@ All notable changes to this add-on are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **Helpers could not be read, saved or deleted.** `ha_config_get`, `ha_config_save` and
+  `ha_config_delete` sent `input_boolean`, `input_number`, `input_select` and
+  `input_text` to `/api/config/<kind>/config/<id>`, an endpoint Home Assistant has only
+  for automations, scripts and scenes, so every call ended in a 404. Helpers now go
+  through their own WebSocket commands (`<domain>/list`, `create`, `update`, `delete`),
+  with a backup before every change, and `input_datetime`, `input_button`, `counter`,
+  `timer` and `schedule` work too. `template` is no longer offered: a template helper
+  made in the UI is an integration, and the answer now says where to change it.
+- **`ha_config_get` without `object_id` did not list anything.** Home Assistant has no
+  endpoint that lists automations, scripts or scenes; the list now comes from their
+  entities, each with the id its configuration is stored under.
+- **`GET /mcp` answered 404.** A streamable HTTP client may try to open a stream there;
+  the transport says to answer 405 when there is none, and a 404 was reported as an
+  error. `DELETE /mcp` answers 405 as well.
+- **The protocol version was echoed back unchecked.** `initialize` now answers with the
+  version the client asked for if it is one this server knows (2024-11-05 up to
+  2025-11-25), and otherwise with the newest.
+- An unknown tool is reported as invalid params (-32602) instead of an unknown method.
+
+### Changed
+
+- Python 3.15 (was 3.12), websockets 17.4, pyyaml 6.0.4, tzdata 2026.6.
+- The Docker health check uses the exec form, as hadolint 2.15 and later require.
+- CI: hadolint-action 3.5.0, setup-buildx-action 4, login-action 4; the tests run on
+  the same Python and package versions as the image.
+
 ## 2.2.2 — 2026-12-02
 
 ### Changed
