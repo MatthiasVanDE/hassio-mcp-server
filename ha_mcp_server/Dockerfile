@@ -21,13 +21,11 @@ FROM python:3.15-slim
 # tzdata gives zoneinfo its database, so the time zone Home Assistant reports can
 # actually be resolved; the slim image ships without it.
 #
-# All three are pinned, so the image published under a version tag is the same code for
-# everyone who installs it -- including anyone who builds it themselves months later.
-# Dependabot raises these.
-RUN pip install --no-cache-dir \
-      websockets==17.4 \
-      tzdata==2026.6 \
-      pyyaml==6.0.4
+# All three are pinned in requirements.txt, so the image published under a version
+# tag is the same code for everyone who installs it -- including anyone who builds it
+# themselves months later. Dependabot raises them there.
+COPY requirements.txt /requirements.txt
+RUN pip install --no-cache-dir -r /requirements.txt
 
 COPY server.py /server.py
 

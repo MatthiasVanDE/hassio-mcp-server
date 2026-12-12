@@ -81,7 +81,7 @@ jobs:
         with:
           python-version: "3.15"
       - name: Install dependencies
-        run: pip install websockets==17.4 pyyaml==6.0.4 tzdata==2026.6
+        run: pip install -r ha_mcp_server/requirements.txt
       - name: Run tests
         run: |
           python tests/test_transport.py
