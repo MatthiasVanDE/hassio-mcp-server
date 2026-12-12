@@ -14,7 +14,7 @@ Access to Home Assistant does NOT go through a long-lived access token but throu
 the SUPERVISOR_TOKEN that the Supervisor injects into the container. That token is
 rotated by the Supervisor and never appears in a configuration file.
 """
-import asyncio, base64, difflib, fnmatch, html, json, os, queue, secrets, sys, threading
+import asyncio, base64, contextvars, difflib, fnmatch, html, io, json, os, queue, secrets, shutil, sys, threading
 import re, signal, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +30,10 @@ PORT = 8099
 # has, and the ingress port must not demand one, because the Supervisor has already
 # authenticated the user before it proxies anything here.
 INGRESS_PORT = 8098
+# The Supervisor's ingress proxy, the only peer the ingress port may answer: the user
+# headers it sets (X-Remote-User-Id) are believed, so a request from any other
+# container on the hassio network could otherwise claim to be an administrator.
+INGRESS_PEERS = {"172.30.32.2"}
 MAX_CHARS = 100_000
 MAX_BODY = 16 * 1024 * 1024
 # Binary data does not fit in an MCP response (which is text). Such payloads are
@@ -60,6 +64,9 @@ TOKEN = ""
 TOKEN_SOURCE = ""
 # Optional second token that may only read; see readonly_refusal().
 READONLY_TOKEN = (OPTIONS.get("readonly_token") or "").strip()
+# Whether the tool call being handled came in on the read-only token. Set around each
+# call in handle_rpc, for the few checks that sit deeper than the arguments (files).
+READONLY_CALL = contextvars.ContextVar("readonly_call", default=False)
 LEVELS = {"debug": 10, "info": 20, "warning": 30, "error": 40}
 LEVEL = LEVELS.get(OPTIONS.get("log_level", "info"), 20)
 
@@ -96,7 +103,9 @@ def clip(text, name="result"):
         return text
     try:
         os.makedirs(SHARE, exist_ok=True)
-        path = os.path.join(SHARE, f"{name}-{datetime.now(TZ).strftime('%Y%m%d-%H%M%S')}.json")
+        # Microseconds in the name: two long answers of the same tool in the same second
+        # (parallel calls) would otherwise overwrite each other's "complete" file.
+        path = os.path.join(SHARE, f"{name}-{datetime.now(TZ).strftime('%Y%m%d-%H%M%S-%f')}.json")
         with open(path, "w") as f:
             f.write(text)
         tail = (f"\n\n[... truncated after {MAX_CHARS} of {len(text)} characters. The COMPLETE "
@@ -118,26 +127,37 @@ def _http(base, method, path, body=None, params=None, timeout=45, headers=None, 
     if params:
         url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method.upper(), headers={
+    # An empty method is GET, the default everywhere else. Passed on as "", urllib
+    # would choose POST as soon as there is a body -- and the read-only check, which
+    # reads "" as GET, would have let that POST through.
+    method = (method or "GET").strip().upper()
+    req = urllib.request.Request(url, data=data, method=method, headers={
         "Authorization": f"Bearer {SUPERVISOR}", "Content-Type": "application/json", **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             ctype = (r.headers.get_content_type() or "").lower()
-            data = r.read()
             if raw:
-                return {"status": r.status, "content_type": ctype, "data": data}
+                return {"status": r.status, "content_type": ctype, "data": r.read()}
             # Anything that is neither JSON nor text (a tar, a JPEG) would come back
-            # as mangled text. Write it to disk and return the path instead.
+            # as mangled text. Write it to disk and return the path instead -- streamed,
+            # because a backup can be larger than the memory the add-on has.
             if ctype and not (ctype.startswith("text/") or "json" in ctype):
-                return _to_share(data, r.headers, path, ctype, r.status)
-            return {"status": r.status, "body": _maybe_json(data.decode("utf-8", "replace"))}
+                return _to_share(r, r.headers, path, ctype, r.status)
+            return {"status": r.status, "body": _maybe_json(r.read().decode("utf-8", "replace"))}
     except urllib.error.HTTPError as e:
         return {"status": e.code, "error": e.reason, "body": _maybe_json(e.read().decode("utf-8", "replace"))}
+    except TimeoutError as e:
+        out = {"status": 0, "error": f"TimeoutError: {e}"}
+        if method != "GET":
+            out["note"] = (f"No answer within {timeout} s. The request may still be running: a backup, an "
+                           "update or a restart goes on without us. Check ha_supervisor GET /jobs/info, or the "
+                           "state of what was changed, before trying again.")
+        return out
     except Exception as e:
         return {"status": 0, "error": f"{type(e).__name__}: {e}"}
 
 
-def _to_share(data, headers, path, ctype, status):
+def _to_share(stream, headers, path, ctype, status):
     os.makedirs(SHARE, exist_ok=True)
     name = ""
     disposition = headers.get("Content-Disposition", "")
@@ -148,10 +168,11 @@ def _to_share(data, headers, path, ctype, status):
         name = os.path.basename(path.rstrip("/")) or "download"
     target = os.path.join(SHARE, name)
     with open(target, "wb") as f:
-        f.write(data)
-    log(f"binary response ({ctype}, {len(data)} bytes) written to {target}")
+        shutil.copyfileobj(stream, f, 1024 * 1024)
+        size = f.tell()
+    log(f"binary response ({ctype}, {size} bytes) written to {target}")
     return {"status": status, "binary": True, "content_type": ctype,
-            "bytes": len(data), "file": target,
+            "bytes": size, "file": target,
             "note": "Binary data does not fit in an MCP response. The file was written to the "
                     "`share` folder, subdirectory ha-mcp."}
 
@@ -169,7 +190,11 @@ def core(method, path, body=None, params=None):
 
 
 def sup(method, path, body=None):
-    return _http(SUP_REST, method, path, body)
+    # A backup, an add-on update or a core update takes minutes on a Raspberry Pi, and
+    # the Supervisor answers only when it is done. Cut off after 45 s, the job went on
+    # while the tool reported a failure, and a second try collided with the first.
+    get = (method or "GET").strip().upper() == "GET"
+    return _http(SUP_REST, method, path, body, timeout=45 if get else 900)
 
 
 async def _ws_run(cmd):
@@ -190,9 +215,10 @@ async def _ws_run(cmd):
 
 
 def ws_cmd(cmd_type, params=None):
-    cmd = {"type": cmd_type}
-    if params:
-        cmd.update(params)
+    # The type goes last: a "type" among the parameters must not replace the command
+    # that was checked (the read-only token allows config/area_registry/list, not a
+    # call_service smuggled in as a parameter).
+    cmd = {**(params or {}), "type": cmd_type}
     try:
         return asyncio.run(_ws_run(cmd))
     except Exception as e:
@@ -210,11 +236,14 @@ def ago(hours):
 
 # ------------------------------------------------------------------------ tools
 def t_rest(a):
-    return core(a.get("method", "GET"), a["path"], json.loads(a["body_json"]) if a.get("body_json") else None)
+    return core(a.get("method") or "GET", a["path"], json.loads(a["body_json"]) if a.get("body_json") else None)
 
 
 def t_ws(a):
-    return ws_cmd(a["command"], json.loads(a["params_json"]) if a.get("params_json") else None)
+    params = json.loads(a["params_json"]) if a.get("params_json") else None
+    if params is not None and not isinstance(params, dict):
+        return {"error": "params_json must be a JSON object"}
+    return ws_cmd(a["command"], params)
 
 
 def t_states(a):
@@ -337,10 +366,10 @@ def t_history(a):
     start = _when(a.get("start") or a.get("hours"), 24)
     end = _when(a["end"], 0) if a.get("end") else datetime.now(TZ)
     if not ids:
-        # Everything, as the REST API gives it: without entity ids the websocket
-        # command refuses, and a whole-house history is rarely what is meant.
-        p = {"minimal_response": "", "no_attributes": "", "end_time": end.isoformat()}
-        return core("GET", f"/history/period/{start.isoformat()}", params=p)
+        # Home Assistant itself refuses a history without entity ids, over REST and over
+        # the websocket alike; the REST call this used to make always came back 400.
+        return {"error": "entity_id is required: history is kept per entity. ha_logbook lists everything "
+                         "that happened in a period; ha_search finds the entity ids."}
     res = ws_cmd("history/history_during_period", {
         "start_time": start.isoformat(), "end_time": end.isoformat(), "entity_ids": ids,
         "minimal_response": True, "no_attributes": not a.get("attributes"),
@@ -397,8 +426,10 @@ def t_statistics(a):
 def t_logbook(a):
     p = {"entity": a["entity_id"]} if a.get("entity_id") else {}
     start = _when(a.get("start") or a.get("hours"), 24)
-    if a.get("end"):
-        p["end_time"] = _when(a["end"], 0).isoformat()
+    # Always an end: without one Home Assistant returns exactly one day from the start,
+    # so "the last 48 hours" used to be the day before yesterday and nothing since.
+    end = _when(a["end"], 0) if a.get("end") else datetime.now(TZ)
+    p["end_time"] = end.isoformat()
     return core("GET", f"/logbook/{start.isoformat()}", params=p)
 
 
@@ -508,14 +539,17 @@ def _list_configs(k):
     """
     states = core("GET", "/states")
     if not isinstance(states.get("body"), list):
-        return states
+        return not_answering(states)
+    # A script's configuration id is its registry unique_id; the object id is the same
+    # only until the entity is renamed.
+    script_ids = _unique_ids("script") if k == "script" else {}
     items = []
     for st in states["body"]:
         eid = st["entity_id"]
         if not eid.startswith(k + "."):
             continue
         attrs = st.get("attributes") or {}
-        oid = eid.split(".", 1)[1] if k == "script" else attrs.get("id")
+        oid = script_ids.get(eid, eid.split(".", 1)[1]) if k == "script" else attrs.get("id")
         items.append({"id": oid, "entity_id": eid, "name": attrs.get("friendly_name"), "state": st.get("state")})
     out = {"kind": k, "count": len(items), "items": items}
     if any(i["id"] is None for i in items):
@@ -524,9 +558,34 @@ def _list_configs(k):
     return out
 
 
+def _unique_ids(platform):
+    """entity_id -> registry unique_id for one platform; empty when the registry is unreachable."""
+    ents = ws_cmd("config/entity_registry/list")
+    if not isinstance(ents, list):
+        return {}
+    return {e["entity_id"]: e.get("unique_id") for e in ents
+            if isinstance(e, dict) and e.get("platform") == platform and e.get("unique_id")}
+
+
+def _config_id(k, oid):
+    """The id a configuration is stored under, also when given as an entity id.
+
+    For automations, scripts, scenes and storage helpers alike that id is the entity's
+    unique_id in the registry. The object id of the entity id is the same only until
+    someone renames the entity; going by it then reached the wrong item, or none, and
+    a save created a duplicate instead of updating.
+    """
+    if not oid.startswith(k + "."):
+        return oid
+    entry = ws_cmd("config/entity_registry/get", {"entity_id": oid})
+    if isinstance(entry, dict) and entry.get("platform") == k and entry.get("unique_id"):
+        return entry["unique_id"]
+    return oid.split(".", 1)[1]
+
+
 def _helper_find(items, k, oid):
     """The helper with this id; the entity id (input_boolean.x) is understood as well."""
-    want = oid.split(".", 1)[1] if oid.startswith(k + ".") else oid
+    want = _config_id(k, oid)
     return next((i for i in items if isinstance(i, dict) and i.get("id") == want), None)
 
 
@@ -551,7 +610,7 @@ def t_cfg_get(a):
                                                "ids": [i.get("id") for i in items]}
     if not oid:
         return _list_configs(k)
-    return core("GET", f"/config/{k}/config/{oid}")
+    return core("GET", f"/config/{k}/config/{_config_id(k, oid)}")
 
 
 def _helper_save(k, oid, cfg):
@@ -622,10 +681,11 @@ def t_cfg_save(a):
     cfg = json.loads(a["config_json"])
     if k in HELPER_KINDS:
         return _helper_save(k, a["object_id"].strip(), cfg)
-    saved, err = _cfg_backup(k, a["object_id"])
+    oid = _config_id(k, a["object_id"].strip())
+    saved, err = _cfg_backup(k, oid)
     if err:
         return err
-    res = core("POST", f"/config/{k}/config/{a['object_id']}", cfg)
+    res = core("POST", f"/config/{k}/config/{oid}", cfg)
     if saved:
         res["backup"] = saved
     if k in ("automation", "script") and isinstance(cfg, dict) and res.get("status") == 200:
@@ -642,10 +702,11 @@ def t_cfg_del(a):
         return refusal
     if k in HELPER_KINDS:
         return _helper_delete(k, a["object_id"].strip())
-    saved, err = _cfg_backup(k, a["object_id"])
+    oid = _config_id(k, a["object_id"].strip())
+    saved, err = _cfg_backup(k, oid)
     if err:
         return err
-    res = core("DELETE", f"/config/{k}/config/{a['object_id']}")
+    res = core("DELETE", f"/config/{k}/config/{oid}")
     if saved:
         res["backup"] = saved
     return res
@@ -739,6 +800,13 @@ def review(cfg, kind):
     states = core("GET", "/states").get("body")
     services = core("GET", "/services").get("body")
     known = {e["entity_id"] for e in states} if isinstance(states, list) else None
+    if known is not None:
+        # Device triggers, conditions and actions name their entity by its registry id
+        # (a 32-character hex string), not by its entity id.
+        ents = ws_cmd("config/entity_registry/list")
+        if isinstance(ents, list):
+            known |= {e["id"] for e in ents if isinstance(e, dict) and e.get("id")}
+            known |= {e["entity_id"] for e in ents if isinstance(e, dict) and e.get("entity_id")}
     svc = {f"{d['domain']}.{name}" for d in services for name in d.get("services", {})} \
         if isinstance(services, list) else None
     refs = []
@@ -839,23 +907,27 @@ def t_upload(a):
         return {"error": f"file not found: {path}"}
     field = a.get("field", "file")
     boundary = "----mcp" + secrets.token_hex(12)
-    with open(path, "rb") as f:
-        payload = f.read()
-    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; "
+    head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; "
             f"filename=\"{os.path.basename(path)}\"\r\n"
-            f"Content-Type: application/octet-stream\r\n\r\n").encode() + payload + \
-           f"\r\n--{boundary}--\r\n".encode()
+            f"Content-Type: application/octet-stream\r\n\r\n").encode()
+    tail = f"\r\n--{boundary}--\r\n".encode()
+    size = os.path.getsize(path)
     base = SUP_REST if a.get("target", "supervisor") == "supervisor" else CORE_REST
     endpoint = a["endpoint"]
     if not endpoint.startswith("/"):
         endpoint = "/" + endpoint
-    req = urllib.request.Request(base + endpoint, data=body, method="POST", headers={
-        "Authorization": f"Bearer {SUPERVISOR}",
-        "Content-Type": f"multipart/form-data; boundary={boundary}"})
     try:
-        with urllib.request.urlopen(req, timeout=600) as r:
-            return {"status": r.status, "bytes_sent": len(payload),
-                    "body": _maybe_json(r.read().decode("utf-8", "replace"))}
+        with open(path, "rb") as f:
+            # Streamed from disk: a backup can be larger than the memory the add-on has,
+            # and reading it whole (and then copying it once more into the body) is how a
+            # restore ran a Raspberry Pi out of memory.
+            req = urllib.request.Request(base + endpoint, data=_Multipart(head, f, tail), method="POST",
+                                         headers={"Authorization": f"Bearer {SUPERVISOR}",
+                                                  "Content-Type": f"multipart/form-data; boundary={boundary}",
+                                                  "Content-Length": str(len(head) + size + len(tail))})
+            with urllib.request.urlopen(req, timeout=600) as r:
+                return {"status": r.status, "bytes_sent": size,
+                        "body": _maybe_json(r.read().decode("utf-8", "replace"))}
     except urllib.error.HTTPError as e:
         return {"status": e.code, "error": e.reason,
                 "body": _maybe_json(e.read().decode("utf-8", "replace"))}
@@ -863,11 +935,33 @@ def t_upload(a):
         return {"status": 0, "error": f"{type(e).__name__}: {e}"}
 
 
+class _Multipart:
+    """A multipart body read in pieces: the part header, the open file, the closing line."""
+
+    def __init__(self, head, f, tail):
+        self.parts = [io.BytesIO(head), f, io.BytesIO(tail)]
+
+    def read(self, n=-1):
+        out = b""
+        while self.parts and (n < 0 or len(out) < n):
+            chunk = self.parts[0].read(-1 if n < 0 else n - len(out))
+            if chunk:
+                out += chunk
+            else:
+                self.parts.pop(0)
+        return out
+
+
+# What takes Home Assistant down and brings it back on the configuration as it is now.
+# /homeassistant/... is the Supervisor's older name for /core/... and still routed.
+SUP_RESTARTS = {"/core/restart", "/core/rebuild", "/core/stop", "/host/reboot", "/host/shutdown"}
+
+
 def t_supervisor(a):
-    method = (a.get("method") or "GET").upper()
+    method = (a.get("method") or "GET").strip().upper()
     endpoint = "/" + a["endpoint"].strip().lstrip("/")
-    if method == "POST" and endpoint.rstrip("/") in ("/core/restart", "/core/rebuild", "/host/reboot") \
-            and not a.get("skip_config_check"):
+    canonical = re.sub(r"^/homeassistant/", "/core/", endpoint.rstrip("/"))
+    if method == "POST" and canonical in SUP_RESTARTS and not a.get("skip_config_check"):
         blocked = restart_blocked()
         if blocked:
             return blocked
@@ -925,14 +1019,23 @@ def t_search(a):
     domain = (a.get("domain") or "").strip()
     area_q = (a.get("area") or "").strip().lower()
     limit = int(a.get("limit") or 25)
-    states = core("GET", "/states").get("body")
+    res = core("GET", "/states")
+    states = res.get("body")
     if not isinstance(states, list):
-        return {"error": "could not read states"}
+        return not_answering(res)
     ents = ws_cmd("config/entity_registry/list")
     devs = ws_cmd("config/device_registry/list")
     areas = ws_cmd("config/area_registry/list")
     ents = {e["entity_id"]: e for e in ents} if isinstance(ents, list) else {}
     devs = {d["id"]: d for d in devs} if isinstance(devs, list) else {}
+    # The registry list leaves aliases out; only the full entries carry them. Since
+    # 2026.x a None among them stands for "the entity's own name".
+    aliases = {}
+    if query and ents:
+        full = ws_cmd("config/entity_registry/get_entries", {"entity_ids": list(ents)})
+        if isinstance(full, dict) and not full.get("error"):
+            aliases = {eid: [x for x in (e.get("aliases") or []) if isinstance(x, str)]
+                       for eid, e in full.items() if isinstance(e, dict)}
     area_name = {x["area_id"]: x["name"] for x in areas} if isinstance(areas, list) else {}
     hits = []
     for st in states:
@@ -947,7 +1050,7 @@ def t_search(a):
             continue
         name = st.get("attributes", {}).get("friendly_name") or ""
         fields = [eid, name, area, dev.get("name_by_user") or dev.get("name") or "",
-                  " ".join(reg.get("aliases") or []), reg.get("original_name") or ""]
+                  " ".join(aliases.get(eid, [])), reg.get("original_name") or ""]
         score = _score(query, fields) if query else 100
         if score >= 50:
             hits.append((score, eid, {"entity_id": eid, "name": name, "state": st.get("state"),
@@ -965,7 +1068,11 @@ def t_search(a):
             out["belongs_to"] = {k: v for k, v in rel.items()
                                  if k in ("area", "device", "integration", "config_entry", "floor", "label")}
             if not out["used_by"]:
-                out["used_by"] = "nothing: no automation, script, scene or group refers to it"
+                # Home Assistant indexes references in triggers, conditions and targets, not
+                # inside templates: "nothing" from search/related is not "unused".
+                out["used_by"] = ("nothing Home Assistant indexes: no automation, script, scene or group names it "
+                                  "directly. A mention inside a template is not indexed; ha_file action=search "
+                                  "finds those.")
             out["note"] = ("used_by covers automations, scripts and scenes, including YAML ones. Dashboards and "
                            "templates are not indexed; search the files with ha_file action=search for those.")
     elif query and a.get("in_config"):
@@ -977,13 +1084,17 @@ def _search_configs(query):
     """Automations and scripts whose configuration mentions the query, via the config API."""
     rx = re.compile(re.escape(query), re.I)
     found = []
-    states = core("GET", "/states").get("body") or []
+    res = core("GET", "/states")
+    states = res.get("body")
+    if not isinstance(states, list):
+        return not_answering(res)
+    script_ids = _unique_ids("script")
     for st in states:
         eid = st["entity_id"]
         if eid.startswith("automation."):
             cid, kind = st.get("attributes", {}).get("id"), "automation"
         elif eid.startswith("script."):
-            cid, kind = eid.split(".", 1)[1], "script"
+            cid, kind = script_ids.get(eid, eid.split(".", 1)[1]), "script"
         else:
             continue
         if not cid:
@@ -995,10 +1106,27 @@ def _search_configs(query):
 
 
 # ---------------------------------------------------------------------- overview
+def not_answering(res):
+    """The answer when Home Assistant returned something other than what was asked for.
+
+    While Core starts or restarts, the Supervisor answers in its place with a line of
+    text ("502: Bad Gateway"). Code that expected a list then failed on it with
+    "string indices must be integers", which says nothing about the actual cause.
+    """
+    body = res.get("body")
+    return {"error": f"Home Assistant did not answer as expected (HTTP {res.get('status') or 'no connection'}); "
+                     "it may be starting or restarting. Try again in a minute.",
+            "detail": res.get("error") or (body[:300] if isinstance(body, str) else None)}
+
+
 def t_overview(a):
     """What needs attention, in one call: the questions you ask first when something is off."""
-    cfg = core("GET", "/config").get("body") or {}
-    states = core("GET", "/states").get("body") or []
+    res = core("GET", "/states")
+    states = res.get("body")
+    if not isinstance(states, list):
+        return not_answering(res)
+    cfg = core("GET", "/config").get("body")
+    cfg = cfg if isinstance(cfg, dict) else {}
     by_domain = {}
     for st in states:
         by_domain[st["entity_id"].split(".", 1)[0]] = by_domain.get(st["entity_id"].split(".", 1)[0], 0) + 1
@@ -1022,7 +1150,8 @@ def t_overview(a):
               if e.get("state") not in ("loaded", "not_loaded") and not e.get("disabled_by")]
     notes = ws_cmd("persistent_notification/get")
     errors = ws_cmd("system_log/list")
-    addons = sup("GET", "/addons").get("body") or {}
+    addons = sup("GET", "/addons").get("body")
+    addons = addons if isinstance(addons, dict) else {}
     stopped = [x["slug"] for x in (addons.get("data") or {}).get("addons", [])
                if x.get("state") in ("error",)]
     out = {
@@ -1213,6 +1342,11 @@ def _resolve(path):
     return full, "" if full == root else os.path.relpath(full, root)
 
 
+def _is_secrets(rel):
+    """A secrets.yaml anywhere: Home Assistant's own, ESPHome's, one inside a package."""
+    return os.path.basename(rel) == "secrets.yaml"
+
+
 def _refusal(rel, writing):
     """Why this file may not be touched, or None. Applies whatever file_access says."""
     parts = rel.split(os.sep) if rel else []
@@ -1221,10 +1355,16 @@ def _refusal(rel, writing):
     # has no use for them, and a tool response is not a place a credential belongs.
     if (top == ".storage" and (name.startswith("auth") or name == "onboarding")) or top == ".cloud":
         return "this file holds login credentials and is never read or written by this add-on"
+    # The rest of .storage holds the credentials of every integration as well
+    # (core.config_entries, application_credentials). A client with the read-only token
+    # may look, not obtain the means to act elsewhere.
+    if top == ".storage" and READONLY_CALL.get():
+        return ("this client connected with the read-only token, and .storage holds the credentials of "
+                "integrations; the registry and dashboard tools show what it contains")
     if writing and top == ".storage":
         return ("Home Assistant owns .storage and overwrites it from memory; a change made here "
                 "is lost or corrupts the file. Use the registry, dashboard or config tools instead")
-    if writing and rel == "secrets.yaml":
+    if writing and _is_secrets(rel):
         return ("secrets.yaml is shown with its values masked, so a rewrite from that would destroy "
                 "every secret. Edit it by hand")
     return None
@@ -1359,14 +1499,20 @@ def t_file(a):
         hits, files = [], 0
         for p in _walk(full, recursive):
             r = os.path.relpath(p, root)
-            if os.path.isdir(p) or _refusal(r, False):
+            # Judged by where a link points, as read does: a symlink named notes.txt that
+            # leads to .storage/auth is .storage/auth.
+            real = os.path.realpath(p)
+            if real != root and not real.startswith(root + os.sep):
+                continue
+            rr = os.path.relpath(real, root)
+            if os.path.isdir(p) or _refusal(r, False) or _refusal(rr, False):
                 continue
             if not (fnmatch.fnmatch(os.path.basename(p), pattern) or fnmatch.fnmatch(r, pattern)):
                 continue
             text, _ = _read_text(p)
             if text is None:
                 continue
-            if r == "secrets.yaml":
+            if _is_secrets(r) or _is_secrets(rr):
                 text = _mask_secrets(text)
             files += 1
             for n, line in enumerate(text.splitlines(), 1):
@@ -1384,7 +1530,7 @@ def t_file(a):
         text, why = _read_text(full)
         if text is None:
             return {"error": why, "path": rel}
-        if rel == "secrets.yaml":
+        if _is_secrets(rel):
             text = _mask_secrets(text)
         lines = text.splitlines(keepends=True)
         first = max(int(a.get("start_line") or 1), 1)
@@ -1610,7 +1756,7 @@ TOOLS = {
    {"entity_id": S("Entity or entities, comma separated."), "start": TIME,
     "end": S("End, same formats. Defaults to now."), "hours": N("Alternative to start: hours back."),
     "attributes": B("Include attributes (much larger)."),
-    "all_changes": B("Every change, not only significant ones.")}, [], ro=True), t_history),
+    "all_changes": B("Every change, not only significant ones.")}, ["entity_id"], ro=True), t_history),
  "ha_statistics": (T("Long-term statistics, kept for years: hourly/daily/monthly mean, min and max for "
    "measurements, sum and change for meters (energy, gas, water). Use this, not history, for anything older "
    "than about ten days or for totals per day.",
@@ -1749,12 +1895,15 @@ def readonly_refusal(name, args):
     spec = TOOLS[name][0]
     if spec["annotations"]["readOnlyHint"]:
         return None
-    method = (args.get("method") or "GET").upper()
-    if name in ("ha_rest", "ha_supervisor") and method == "GET":
-        return None
+    method = (args.get("method") or "GET").strip().upper()
     if name == "ha_file" and (args.get("action") or "read") in ("list", "read", "search"):
         return None
     if name == "ha_dashboard" and (args.get("action") or "get") in ("list", "get"):
+        return None
+    if name == "ha_supervisor" and method == "GET" and \
+            re.search(r"(^|/)addons/[^/]+/options", args.get("endpoint") or ""):
+        return "an add-on's options hold its credentials, and this client connected with the read-only token."
+    if name in ("ha_rest", "ha_supervisor") and method == "GET":
         return None
     if name == "ha_addon_action" and args.get("action") in ("info", "logs"):
         return None
@@ -1762,6 +1911,43 @@ def readonly_refusal(name, args):
         return None
     return (f"{name} with these arguments can change Home Assistant, and this client connected with the "
             "read-only token. Nothing was changed.")
+
+
+# Keys whose value is a credential, wherever they turn up in an answer: an add-on's
+# password option, a discovery's MQTT login, a camera's access_token attribute.
+CREDENTIAL_KEY = re.compile(r"(pass(word|wd)?|secret|token|api_?key|psk|private_key|credentials?)$", re.I)
+REDACTED = "[redacted for the read-only token]"
+
+
+def redact(value):
+    """An answer as a read-only client may see it: without the means to act elsewhere.
+
+    The add-on's own info carries its options, and with them both tokens; another
+    add-on's info carries its passwords. Read-only is look-but-not-touch, and a
+    credential is a way to touch.
+    """
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if isinstance(k, str) and CREDENTIAL_KEY.search(k) and isinstance(v, str) and v:
+                out[k] = REDACTED
+            elif k == "options" and isinstance(v, dict) and ("slug" in value or "boot" in value):
+                # An add-on's configuration, whatever its keys are called.
+                out[k] = {ok: REDACTED for ok in v}
+            else:
+                out[k] = redact(v)
+        return out
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    return value
+
+
+def redact_text(text):
+    """The tokens of this add-on, wherever they appear verbatim (its own log, a file)."""
+    for secret in (TOKEN, READONLY_TOKEN):
+        if secret and len(secret) >= 8:
+            text = text.replace(secret, REDACTED)
+    return text
 
 
 def readonly_tool_visible(name):
@@ -1818,21 +2004,36 @@ def handle_rpc(req, readonly=False):
         p = req.get("params") if isinstance(req.get("params"), dict) else {}
         name = p.get("name")
         args = p.get("arguments") or {}
-        if name not in TOOLS:
+        if not isinstance(name, str) or name not in TOOLS:
             # -32602, invalid params: the method exists, the tool named in it does not.
             return {"jsonrpc": "2.0", "id": rid,
                     "error": {"code": -32602, "message": f"unknown tool: {name}"}}
+        # Arguments that do not fit the schema are the caller's to correct, so they come
+        # back as a tool error the model can read and act on. Without this check a missing
+        # argument surfaced as "KeyError: 'command'".
+        if not isinstance(args, dict):
+            problem = "arguments must be a JSON object"
+        else:
+            missing = [k for k in TOOLS[name][0]["inputSchema"].get("required", []) if args.get(k) in (None, "")]
+            problem = f"missing required argument{'s' if len(missing) > 1 else ''}: {', '.join(missing)}" \
+                if missing else None
+        if problem:
+            return {"jsonrpc": "2.0", "id": rid,
+                    "result": {"content": [{"type": "text", "text": f"{name}: {problem}"}], "isError": True}}
         log(f"tool {name}{' (read-only)' if readonly else ''} "
             f"{json.dumps(args, ensure_ascii=False)[:160]}", "debug")
         refusal = readonly_refusal(name, args) if readonly else None
         if refusal:
             return {"jsonrpc": "2.0", "id": rid,
                     "result": {"content": [{"type": "text", "text": refusal}], "isError": True}}
+        mark = READONLY_CALL.set(bool(readonly))
         try:
             out = TOOLS[name][1](args)
             # A tool that returns something other than text (a camera image) says so.
             if isinstance(out, dict) and "__content__" in out:
                 return {"jsonrpc": "2.0", "id": rid, "result": {"content": out["__content__"], "isError": False}}
+            if readonly:
+                out = redact(out)
             if name not in VERBATIM_TOOLS:
                 out = localize(out)
             txt = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, default=str)
@@ -1840,6 +2041,10 @@ def handle_rpc(req, readonly=False):
         except Exception as e:
             log(f"tool {name} failed: {type(e).__name__}: {e}", "error")
             txt, err = f"{type(e).__name__}: {e}", True
+        finally:
+            READONLY_CALL.reset(mark)
+        if readonly:
+            txt = redact_text(txt)
         return {"jsonrpc": "2.0", "id": rid,
                 "result": {"content": [{"type": "text", "text": clip(txt, name)}], "isError": err}}
     if rid is None:
@@ -2237,7 +2442,8 @@ you deliberately make it so.</footer>
 
 class IngressHandler(BaseHTTPRequestHandler):
     """Everything here is reachable only through the Supervisor: the port is not
-    published to the host, and Supervisor only proxies a logged-in session."""
+    published to the host, Supervisor only proxies a logged-in session, and a request
+    that does not come from the Supervisor's proxy is refused."""
 
     protocol_version = "HTTP/1.1"
 
@@ -2248,6 +2454,10 @@ class IngressHandler(BaseHTTPRequestHandler):
         # Ingress rewrites the path, so any path is the page -- except the odds and ends
         # a browser asks for on its own. Rendering the page for a favicon would mean an
         # API call and a user lookup for nothing.
+        if self.client_address[0] not in INGRESS_PEERS:
+            log(f"ingress request from {self.client_address[0]} refused: only the Supervisor's ingress "
+                f"proxy ({', '.join(sorted(INGRESS_PEERS))}) may open the add-on page", "warning")
+            return self.send_error(403)
         path = urllib.parse.urlparse(self.path).path
         if os.path.splitext(path)[1] in (".ico", ".png", ".svg", ".css", ".js", ".map"):
             return self.send_error(404)

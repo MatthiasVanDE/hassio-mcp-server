@@ -26,10 +26,58 @@ All notable changes to this add-on are documented here. The format follows
   version the client asked for if it is one this server knows (2024-11-05 up to
   2025-11-25), and otherwise with the newest.
 - An unknown tool is reported as invalid params (-32602) instead of an unknown method.
+- **`ha_logbook` returned the wrong window.** Without an end Home Assistant returns one
+  day from the start, so `hours=48` gave the day before yesterday and nothing since.
+  An end (default now) is always sent.
+- **A renamed entity sent `ha_config_*` to the wrong item.** A script's configuration
+  id, and a helper's, is its registry `unique_id`; the object id matches only until the
+  entity is renamed. Looking up by entity id, or listing scripts, now goes through the
+  registry, so a save updates instead of creating a duplicate.
+- **The review after saving flagged device automations.** Device triggers, conditions
+  and actions name their entity by its registry id; those now count as existing.
+- **The restart guard had gaps.** `/homeassistant/restart`, `/homeassistant/stop`,
+  `/core/stop` and `/host/shutdown` through `ha_supervisor` are now checked like
+  `/core/restart`.
+- **Long Supervisor jobs were reported as failures.** A backup or an update takes
+  minutes on a Raspberry Pi; Supervisor calls that change something now wait up to 15
+  minutes, and a timeout says the job may still be running and where to look.
+- **Backups went through memory whole.** Downloads are streamed to the share folder and
+  uploads streamed from it, instead of being held in memory (twice, for an upload).
+- `ha_search` found nothing by alias: the registry list it read carries none. Aliases
+  now come from the full registry entries.
+- `ha_history` requires `entity_id`, as Home Assistant does; without it the answer was
+  always a 400.
+- Arguments that do not fit the schema (a missing required one, a list instead of an
+  object) come back as a tool error naming the problem, instead of `KeyError`.
+- While Home Assistant restarts, `ha_overview`, `ha_search` and `ha_config_get` say it
+  is not answering, instead of failing with a `TypeError`.
+- Two long answers of the same tool in the same second no longer overwrite each
+  other's file in the share folder.
+
+### Security
+
+- **The read-only token could change things.** `ha_ws` let a `type` in `params_json`
+  replace the command that had been checked, so `config/area_registry/list` with
+  `{"type": "call_service", ...}` called a service. `ha_rest` with an empty `method`
+  passed the check as `GET` and went out as `POST`. Both are closed.
+- **The read-only token could read credentials.** An add-on's info carries its
+  options: this add-on's own tokens, another add-on's passwords. For a read-only client
+  the options are now redacted, `/addons/<slug>/options/config` is refused, values under
+  keys such as `password`, `token` and `api_key` are redacted in every answer, and the
+  add-on's tokens are removed from logs. `.storage`, which holds the credentials of
+  every integration, is no longer readable with the read-only token.
+- **Only the top-level `secrets.yaml` was masked.** `esphome/secrets.yaml` (Wi-Fi
+  password, API and OTA keys) and one inside a package came back in plain text through
+  `ha_file` read and search, to either token. Every `secrets.yaml` is masked now, and
+  search judges a symlink by the file it points to.
+- **The add-on page believed any caller.** The ingress port trusts the user headers it
+  receives, and answered every container on the hassio network. It now answers only
+  the Supervisor's ingress proxy (172.30.32.2), as the add-on documentation requires.
 
 ### Changed
 
-- Python 3.15 (was 3.12), websockets 17.4, pyyaml 6.0.4, tzdata 2026.6.
+- Python 3.15 (was 3.12), websockets 17.4, pyyaml 6.0.4, tzdata 2026.6. The Python
+  packages are pinned in `requirements.txt`, where Dependabot keeps them current.
 - The Docker health check uses the exec form, as hadolint 2.15 and later require.
 - CI: hadolint-action 3.5.0, setup-buildx-action 4, login-action 4; the tests run on
   the same Python and package versions as the image.

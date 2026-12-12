@@ -8,6 +8,7 @@ search, history, logs, the restart guard and the read-only token.
 
 Run with: python tests/test_tools.py
 """
+import email.message
 import importlib.util
 import json
 import os
@@ -57,6 +58,8 @@ def files(m, tmp):
     open(os.path.join(cfg, "secrets.yaml"), "w").write("wifi: hunter2\nblock: |\n  line one\n  line two\n")
     open(os.path.join(cfg, ".storage", "auth"), "w").write('{"refresh_tokens": []}')
     open(os.path.join(cfg, ".storage", "core.entity_registry"), "w").write('{"data": {}}')
+    os.makedirs(os.path.join(cfg, "esphome"))
+    open(os.path.join(cfg, "esphome", "secrets.yaml"), "w").write("wifi_password: swordfish\n")
     m.CONFIG_DIR = cfg
     m.SHARE = os.path.join(tmp, "share")
     m.BACKUP_DIR = os.path.join(m.SHARE, "backups")
@@ -83,6 +86,17 @@ def files(m, tmp):
     check("login data is never read", "credentials" in out["error"], True)
     out, _ = call(m, "ha_file", {"action": "read", "path": ".storage/core.entity_registry"})
     check("the rest of .storage can be read", out["content"], '{"data": {}}')
+    out, _ = call(m, "ha_file", {"action": "read", "path": ".storage/core.entity_registry"}, readonly=True)
+    check("but not with the read-only token: it holds integration credentials", "read-only" in out["error"], True)
+    out, _ = call(m, "ha_file", {"action": "read", "path": "esphome/secrets.yaml"})
+    check("a secrets.yaml in a subdirectory is masked as well",
+          ("swordfish" in out["content"], "wifi_password:" in out["content"]), (False, True))
+    out, _ = call(m, "ha_file", {"action": "search", "query": "swordfish", "pattern": "*"})
+    check("and never found by search", out["hits"], [])
+    os.symlink(os.path.join(cfg, ".storage", "auth"), os.path.join(cfg, "notes.txt"))
+    out, _ = call(m, "ha_file", {"action": "search", "query": "refresh_tokens", "pattern": "*"})
+    check("search judges a symlink by where it points", out["hits"], [])
+    os.remove(os.path.join(cfg, "notes.txt"))
 
     out, _ = call(m, "ha_file", {"action": "search", "query": "zwembad"})
     check("search finds the line", [(h["file"], h["line"]) for h in out["hits"]], [("template.yaml", 2)])
@@ -113,6 +127,8 @@ def files(m, tmp):
     check("an ambiguous edit is refused", "must match exactly once" in out["error"], True)
     out, _ = call(m, "ha_file", {"action": "write", "path": "secrets.yaml", "content": "a: b\n"})
     check("secrets.yaml is never written", "masked" in out["error"], True)
+    out, _ = call(m, "ha_file", {"action": "write", "path": "esphome/secrets.yaml", "content": "a: b\n"})
+    check("nor ESPHome's", "masked" in out["error"], True)
     out, _ = call(m, "ha_file", {"action": "write", "path": ".storage/core.entity_registry", "content": "{}"})
     check(".storage is never written", "Home Assistant owns" in out["error"], True)
     out, _ = call(m, "ha_file", {"action": "write", "path": "packages/pool.yaml", "content": "sensor: []\n"})
@@ -144,9 +160,13 @@ def config_review(m):
             return {"status": 200, "body": {"alias": "old"}}
         return {"status": 200, "body": {"result": "ok"}}
     m.core = core
+    m.ws_cmd = lambda cmd, params=None: [{"id": "0123456789abcdef0123456789abcdef", "entity_id": "light.keuken"}] \
+        if cmd == "config/entity_registry/list" else {"error": "not here"}
     cfg = {"alias": "Hal", "mode": "single",
            "triggers": [{"trigger": "state", "entity_id": "binary_sensor.motion_hal", "to": "on"}],
-           "conditions": [{"condition": "template", "value_template": "{{ now().hour > 7 }}"}],
+           "conditions": [{"condition": "template", "value_template": "{{ now().hour > 7 }}"},
+                          {"condition": "device", "device_id": "d1", "domain": "light", "type": "is_on",
+                           "entity_id": "0123456789abcdef0123456789abcdef"}],
            "actions": [{"action": "light.turn_on", "target": {"entity_id": ["light.keuken", "light.hal"]}},
                        {"delay": "00:02:00"}, {"action": "light.turn_of", "entity_id": "light.keuken"}]}
     out, _ = call(m, "ha_config_save", {"kind": "automation", "object_id": "hal", "config_json": json.dumps(cfg)})
@@ -156,6 +176,7 @@ def config_review(m):
     check("a missing entity is named", "light.hal" in missing, True)
     check("a misspelt service is named", "light.turn_of" in missing, True)
     check("an existing entity is not", "light.keuken does not" in missing, False)
+    check("nor a device condition's entity, named by its registry id", "0123456789abcdef" in missing, False)
     advice = " ".join(out["review"]["advice"])
     check("time of day in a template gets advice", "time condition" in advice, True)
     check("a motion automation with a delay in mode single", "mode: restart" in advice, True)
@@ -181,13 +202,18 @@ def config_kinds(m):
         calls.append((method, path))
         return {"status": 200, "body": states} if path == "/states" else {"status": 404, "body": "404: Not Found"}
     m.core = core
+    # The script entity was renamed: its configuration is still stored as rolluiken_sluiten.
+    m.ws_cmd = lambda cmd, params=None: [{"entity_id": "script.rolluiken_dicht", "platform": "script",
+                                          "unique_id": "rolluiken_sluiten"}] \
+        if cmd == "config/entity_registry/list" else {"error": "not here"}
     out, _ = call(m, "ha_config_get", {"kind": "automation"})
     check("automations are listed from their entities, not from an endpoint that does not exist",
           [(i["id"], i["entity_id"]) for i in out["items"]],
           [("1700", "automation.hal"), (None, "automation.yaml_elders")])
     check("one without an id is explained", "YAML" in out["note"], True)
     out, _ = call(m, "ha_config_get", {"kind": "script"})
-    check("a script's id is its object id", [i["id"] for i in out["items"]], ["rolluiken_dicht"])
+    check("a script's id is its registry unique_id, which survives a rename",
+          [i["id"] for i in out["items"]], ["rolluiken_sluiten"])
     check("and no REST call went to /config/<kind>/config", [c for c in calls if c[1] != "/states"], [])
 
     store = [{"id": "vakantiemodus", "name": "Vakantiemodus", "icon": "mdi:airplane"}]
@@ -203,12 +229,16 @@ def config_kinds(m):
             return {k: v for k, v in params.items() if k != "input_boolean_id"} | {"id": params["input_boolean_id"]}
         if cmd_type == "input_boolean/delete":
             return None
+        if cmd_type == "config/entity_registry/get" and params["entity_id"] == "input_boolean.op_reis":
+            return {"entity_id": "input_boolean.op_reis", "platform": "input_boolean", "unique_id": "vakantiemodus"}
         return {"error": {"code": "unknown_command"}}
     m.ws_cmd = ws_cmd
     out, _ = call(m, "ha_config_get", {"kind": "input_boolean"})
     check("helpers are listed through input_boolean/list", (out["count"], ws[-1][0]), (1, "input_boolean/list"))
     out, _ = call(m, "ha_config_get", {"kind": "input_boolean", "object_id": "input_boolean.vakantiemodus"})
     check("one helper, by id or entity id", out["name"], "Vakantiemodus")
+    out, _ = call(m, "ha_config_get", {"kind": "input_boolean", "object_id": "input_boolean.op_reis"})
+    check("a renamed entity id still finds its helper", out.get("name"), "Vakantiemodus")
     out, _ = call(m, "ha_config_get", {"kind": "input_boolean", "object_id": "nope"})
     check("an unknown helper says which ids exist", out["ids"], ["vakantiemodus"])
 
@@ -316,7 +346,10 @@ def search(m):
 
     def ws(cmd, params=None):
         if cmd == "config/entity_registry/list":
-            return [{"entity_id": "light.keuken", "area_id": "kitchen", "aliases": ["kookeiland"]}]
+            # As Home Assistant gives it: the list carries no aliases.
+            return [{"entity_id": "light.keuken", "area_id": "kitchen"}]
+        if cmd == "config/entity_registry/get_entries":
+            return {"light.keuken": {"aliases": [None, "kookeiland"]}}
         if cmd == "config/area_registry/list":
             return [{"area_id": "kitchen", "name": "Keuken"}]
         if cmd == "search/related":
@@ -333,6 +366,39 @@ def search(m):
     check("an exact id says what uses it", out["used_by"], {"automation": ["automation.boost"]})
     out, _ = call(m, "ha_search", {"area": "keuken"})
     check("an area filter", [e["entity_id"] for e in out["entities"]], ["light.keuken"])
+    m.ws_cmd = lambda cmd, params=None: {} if cmd == "search/related" else []
+    out, _ = call(m, "ha_search", {"query": "light.keuken"})
+    check("nothing indexed is not called unused: templates are not indexed",
+          "template" in out["used_by"], True)
+
+
+def core_restarting(m):
+    print("while Home Assistant restarts")
+    # What the Supervisor answers in Core's place while it starts: a line of text.
+    m.core = lambda method, path, *a, **k: {"status": 502, "error": "Bad Gateway", "body": "502: Bad Gateway"}
+    m.sup = lambda method, path, *a, **k: {"status": 200, "body": {"data": {"addons": []}}}
+    m.ws_cmd = lambda cmd, params=None: {"error": "ConnectionRefusedError"}
+    for tool, args in (("ha_overview", {}), ("ha_search", {"query": "x", "in_config": True}),
+                       ("ha_config_get", {"kind": "automation"})):
+        out, res = call(m, tool, args)
+        text = json.dumps(out)
+        check(f"{tool} says Home Assistant is not answering, instead of a TypeError",
+              (res["isError"], "502" in text, "TypeError" in text), (True, True, False))
+
+
+def arguments(m):
+    print("arguments that do not fit the schema")
+    out, res = call(m, "ha_ws", {})
+    check("a missing required argument is named", (res["isError"], out),
+          (True, "ha_ws: missing required argument: command"))
+    out, res = call(m, "ha_config_save", {"kind": "script"})
+    check("several are named at once", out, "ha_config_save: missing required arguments: object_id, config_json")
+    resp = m.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "ha_states", "arguments": ["sensor.x"]}})
+    check("arguments that are not an object are a tool error, not a crash",
+          (resp["result"]["isError"], "JSON object" in resp["result"]["content"][0]["text"]), (True, True))
+    resp = m.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": ["ha_states"]}})
+    check("a tool name that is not a string is an unknown tool", resp["error"]["code"], -32602)
 
 
 def history_and_logs(m):
@@ -361,6 +427,15 @@ def history_and_logs(m):
     out, _ = call(m, "ha_error_log", {"source": "errors", "level": "error"})
     check("errors are filtered by level", [e["logger"] for e in out["entries"]], ["custom_components.dobiss"])
     check("with their count", out["entries"][0]["count"], 7)
+
+    out, res = call(m, "ha_history", {"start": "6h"})
+    check("history without an entity id says it needs one", (res["isError"], "entity_id" in str(out)), (True, True))
+
+    asked = []
+    m.core = lambda method, path, body=None, params=None: asked.append((path, params)) or {"status": 200, "body": []}
+    call(m, "ha_logbook", {"hours": 48})
+    check("the logbook always gets an end, or Home Assistant returns one day from the start",
+          "end_time" in asked[-1][1], True)
 
     sent = {}
 
@@ -398,6 +473,9 @@ def restart_guard(m):
     m.sup = lambda *a, **k: {"status": 200}
     out, _ = call(m, "ha_supervisor", {"endpoint": "core/restart", "method": "POST"})
     check("a Supervisor restart is guarded too", "restart refused" in out["error"], True)
+    for endpoint in ("/homeassistant/restart", "/homeassistant/stop/", "host/shutdown"):
+        out, _ = call(m, "ha_supervisor", {"endpoint": endpoint, "method": "post"})
+        check(f"and {endpoint}, under any spelling", "restart refused" in str(out.get("error")), True)
 
 
 def readonly(m):
@@ -425,6 +503,91 @@ def readonly(m):
               + (" allowed" if allowed else " refused"), refused, not allowed)
     resp = m.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, True)
     check("the instructions say so", "READ-ONLY" in resp["result"]["instructions"], True)
+
+    # The add-on's own info carries its options, and with them both tokens.
+    m.TOKEN, m.READONLY_TOKEN = "full-token-0123456789", "ro-token-0123456789"
+    info = {"result": "ok", "data": {"slug": "self", "state": "started", "boot": "auto",
+                                     "options": {"token": m.TOKEN, "readonly_token": m.READONLY_TOKEN,
+                                                 "log_level": "info"}}}
+    m.sup = lambda *a, **k: {"status": 200, "body": info}
+    out, _ = call(m, "ha_addon_action", {"slug": "self", "action": "info"}, readonly=True)
+    check("a read-only client does not get the tokens from the add-on's info",
+          (m.TOKEN in json.dumps(out), m.READONLY_TOKEN in json.dumps(out), out["body"]["data"]["state"]),
+          (False, False, "started"))
+    out, _ = call(m, "ha_addon_action", {"slug": "self", "action": "info"})
+    check("a full client does", out["body"]["data"]["options"]["token"], m.TOKEN)
+    m.supervisor_log = lambda *a, **k: {"status": 200, "body": f"one was generated for you:\n    {m.TOKEN}\n"}
+    out, _ = call(m, "ha_addon_action", {"slug": "self", "action": "logs"}, readonly=True)
+    check("nor from its log", m.TOKEN in json.dumps(out), False)
+    _, result = call(m, "ha_supervisor", {"endpoint": "addons/a0d7b954_ssh/options/config"}, readonly=True)
+    check("an add-on's options are refused outright", "credentials" in result["content"][0]["text"], True)
+    m.core = lambda *a, **k: {"status": 200, "body": [{"entity_id": "camera.voordeur",
+                                                        "attributes": {"access_token": "abc", "friendly_name": "V"}}]}
+    out, _ = call(m, "ha_rest", {"path": "/states"}, readonly=True)
+    check("credential attributes are redacted",
+          (out["body"][0]["attributes"]["access_token"] != "abc", out["body"][0]["attributes"]["friendly_name"]),
+          (True, "V"))
+
+
+def plumbing(m):
+    print("plumbing")
+    seen = {}
+
+    class Answer:
+        status = 200
+        headers = email.message.Message()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, *a):
+            return b"{}"
+
+    def urlopen(req, timeout=None):
+        seen["method"] = req.get_method()
+        return Answer()
+    real = m.urllib.request.urlopen
+    m.urllib.request.urlopen = urlopen
+    try:
+        Answer.headers["Content-Type"] = "application/json"
+        m._http("http://x", "", "/services/homeassistant/restart", {})
+        check("an empty method is GET, also with a body (urllib would make it POST)", seen["method"], "GET")
+        m.READONLY_TOKEN = "ro"
+        _, result = call(m, "ha_rest", {"path": "/services/homeassistant/restart", "method": "",
+                                        "body_json": "{}"}, readonly=True)
+        check("so the read-only token cannot slip a POST through", seen["method"], "GET")
+    finally:
+        m.urllib.request.urlopen = real
+
+    sent = []
+
+    async def ws_run(cmd):
+        sent.append(cmd)
+        return {}
+    m._ws_run = ws_run
+    m.ws_cmd("config/area_registry/list", {"type": "call_service", "domain": "homeassistant"})
+    check("a parameter cannot replace the websocket command", sent[-1]["type"], "config/area_registry/list")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "backup.tar")
+        open(path, "wb").write(b"x" * 300_000)
+        with open(path, "rb") as f:
+            body = m._Multipart(b"HEAD", f, b"TAIL")
+            parts = []
+            while chunk := body.read(65536):
+                parts.append(chunk)
+        joined = b"".join(parts)
+        check("an upload is streamed in pieces, header, file and closing line in order",
+              (len(parts) > 1, joined[:4], joined[-4:], len(joined)), (True, b"HEAD", b"TAIL", 300_008))
+
+    m.SHARE = tempfile.mkdtemp()
+    first = m.clip("x" * (m.MAX_CHARS + 1), "ha_states")
+    second = m.clip("y" * (m.MAX_CHARS + 1), "ha_states")
+    check("two long answers in the same second keep separate files",
+          first.rsplit("written to ", 1)[1] != second.rsplit("written to ", 1)[1], True)
 
 
 def camera(m):
@@ -507,7 +670,8 @@ def main():
         traces(m)
         dashboards(m)
     fresh = load()
-    for test in (time_zone, search, history_and_logs, restart_guard, readonly, camera, catalogue):
+    for test in (time_zone, search, core_restarting, arguments, history_and_logs, restart_guard, readonly, plumbing,
+                 camera, catalogue):
         m = load()
         m.SHARE = fresh.SHARE
         test(m)
