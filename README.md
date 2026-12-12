@@ -11,10 +11,12 @@
 This add-on turns the complete Home Assistant **REST API**, **WebSocket API** and
 **Supervisor API** into [Model Context Protocol][mcp] tools, served over HTTP from
 the machine Home Assistant already runs on. An MCP client — Claude, or any other —
-can then read state, history and long-term statistics, call any service, create and
-edit automations and see why they did what they did, search entities and what uses
-them, edit dashboards and YAML files with a backup of every change, read the logs, and
-manage add-ons and backups.
+can then read state, history and long-term statistics, find and call any action,
+create and edit automations and see why they did what they did, search entities and
+what uses them, set up integrations and change their options through the same dialogs
+the UI uses, work through repairs and updates, edit registries, dashboards, blueprints
+and YAML files with a backup of every change, read the logs, and manage add-ons and
+Home Assistant's own backups.
 
 [![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.][repo-badge]][repo-link]
 
@@ -28,11 +30,16 @@ requests and a deliberately narrow one. This add-on solves a different problem.
 | | Built-in `mcp_server` | This add-on |
 |---|---|---|
 | Entities visible | only those exposed to Assist | every entity, always |
-| Services | the Assist intent set | every service in every domain |
-| Create or edit automations | no | yes |
-| Registries (devices, areas, floors, labels) | no | yes |
+| Actions (services) | the Assist intent set | every action in every domain, searchable with its fields |
+| Create or edit automations, scripts, scenes, helpers | no | yes, validated and reviewed |
+| Why an automation did what it did (traces) | no | yes, step by step |
+| Registries (entities, devices, areas, floors, labels, categories) | read only, partly | read and change |
+| Set up integrations, change their options, fix repairs | no | yes, through the UI's own flows |
+| Updates, Home Assistant backups, system health | no | yes |
+| Dashboards, blueprints, energy settings, YAML files | no | yes, each change backed up |
 | Read core / host / Supervisor logs | no | yes |
-| Manage add-ons, backups, the host | no | yes |
+| Manage add-ons and the host | no | yes |
+| Prompts and resources | prompts | prompts, resources and completion |
 | Arbitrary REST / WebSocket calls | no | yes |
 | Runs when your laptop is closed | n/a | yes — it lives on the HA machine |
 
@@ -50,12 +57,19 @@ refactor it, and build it out. That is a much larger grant of authority, which i
   behind a *Show secrets* toggle with a copy button, a ready-made command for Claude
   Code, a ready-made JSON configuration for everything else, and the live tool list.
   No token to invent, no documentation to read first.
-- **26 tools** covering state, search, history, statistics, logbook, services,
-  templates, automation traces, config, YAML files, dashboards, registries, logs,
-  cameras, add-ons, backups and raw API access.
+- **40 tools** covering state, search, history, statistics, logbook, actions and their
+  fields, templates and condition tests, automation traces, config, blueprints, YAML
+  files, dashboards, registries, integrations and their setup flows, repairs, updates,
+  Home Assistant backups, system health and the database, energy settings, Assist,
+  the Marketplace, calendars, to-do lists, logs, cameras, add-ons and raw API access.
+- **Prompts and resources.** Ready-made tasks (`diagnose`, `debug_automation`,
+  `create_automation`, `cleanup`, …) appear as slash commands; the overview, repairs,
+  an entity, an automation or a file can be attached as a resource, with completion
+  of their names.
 - **Every change can be undone.** Overwriting or deleting an automation, a script, a
-  dashboard or a file first keeps the previous version in `share/ha-mcp/backups`, and
-  refuses to go ahead when it cannot. YAML is checked before it is written, and a
+  dashboard, a registry entry, a blueprint, the energy settings, an add-on's options
+  or a file first keeps the previous version in `share/ha-mcp/backups`, and refuses to
+  go ahead when it cannot. YAML is checked before it is written, and a
   restart is refused while the configuration check fails.
 - **A read-only token**, optionally, for clients that should look but not touch.
 - **No long-lived access token.** The add-on authenticates to Home Assistant with the
@@ -103,7 +117,7 @@ refactor it, and build it out. That is a much larger grant of authority, which i
    [09:12:04] INFO    time zone: Europe/Brussels (from Home Assistant)
    [09:12:04] INFO    clients should connect to http://192.168.0.16:8099/mcp
    [09:12:04] INFO    file access to the configuration directory: read_only
-   [09:12:04] INFO    26 tools available on port 8099 (/mcp, /sse, /health)
+   [09:12:04] INFO    40 tools available on port 8099 (/mcp, /sse, /health)
    [09:12:04] INFO    add-on page on ingress port 8098
    ```
 
@@ -163,13 +177,13 @@ same bearer token.
 
 ```bash
 curl -s http://homeassistant.local:8099/health
-# {"status": "ok", "version": "2.2.2", "tools": 26}
+# {"status": "ok", "version": "2.3.0", "tools": 40}
 
 curl -s http://homeassistant.local:8099/mcp \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq '.result.tools | length'
-# 26
+# 40
 ```
 
 ## The tools
@@ -179,24 +193,38 @@ curl -s http://homeassistant.local:8099/mcp \
 | `ha_overview` | What needs attention: unavailable entities, updates, repairs, failing integrations, errors |
 | `ha_search` | Find entities by name, area, device or alias, typo-tolerant — and what uses one |
 | `ha_states` | Read one entity in full, or a filtered list by domain or search text |
-| `ha_service` | Call any service in any domain; a restart checks the configuration first |
-| `ha_template` | Render a Jinja2 template inside Home Assistant |
+| `ha_service` | Call any action, targeting entities, devices, areas, floors or labels; a restart checks the configuration first |
+| `ha_actions` | Search the actions, with their fields, targets and whether they return data |
+| `ha_fire_event` | Fire an event on the event bus |
+| `ha_template` | Render a Jinja2 template; test a condition now; validate triggers, conditions and actions |
 | `ha_history` | State changes over a period, as compact `[time, state]` pairs |
 | `ha_statistics` | Long-term statistics: hourly, daily or monthly mean/min/max and meter totals |
 | `ha_logbook` | Who or what changed something, and when |
 | `ha_error_log` | The de-duplicated error list, or the core, host or Supervisor log with search and level filters |
 | `ha_traces` | Why an automation or script did what it did, run by run and step by step |
-| `ha_config_get` | Read an automation, script, scene or helper |
+| `ha_config_get` | Read an automation, script, scene, helper, zone, person or tag |
 | `ha_config_save` | Create or overwrite one — backed up first, and checked for missing entities and services |
 | `ha_config_delete` | Delete one, backed up first |
+| `ha_blueprint` | List, read, import, substitute or delete blueprints |
 | `ha_check_config` | Check the YAML configuration, as the UI does before a restart |
 | `ha_file` | List, read and search the configuration directory; write and edit YAML if you allow it |
-| `ha_dashboard` | Read a dashboard or part of one, and change it with a patch instead of a full rewrite |
+| `ha_dashboard` | Read a dashboard or part of one and change it with a patch; create, delete, custom resources |
 | `ha_camera` | A camera snapshot, returned as an image the model can look at |
-| `ha_registry` | List entities, devices, areas, floors, labels or integrations |
-| `ha_expose` | Expose entities to Assist, or hide them |
+| `ha_registry` | Read and change entities (name, aliases, area, labels, rename), devices, areas, floors, labels, categories |
+| `ha_integration` | Integrations: state, devices and entities, reload, enable, disable, delete, diagnostics, debug logging |
+| `ha_flow` | Set up an integration or helper, change its options, reconfigure it, fix a repair — step by step |
+| `ha_repairs` | The repair issues with their explanation; ignore or fix |
+| `ha_updates` | Pending updates, release notes, install, skip |
+| `ha_backup` | Home Assistant's backups on every location: list, create, delete, restore |
+| `ha_system` | System health, core configuration, reload, restart, database size and what takes the space, Labs |
+| `ha_energy` | The Energy dashboard's configuration and its problems |
+| `ha_assist` | How Assist understands a sentence, or carry it out |
+| `ha_marketplace` | The Marketplace: search, install, update, custom repositories |
+| `ha_calendar` | Calendar events: read, create, update, delete |
+| `ha_todo` | To-do lists and their items |
+| `ha_expose` | What the voice assistants can see; expose or hide entities |
 | `ha_addons` | List installed add-ons and their state |
-| `ha_addon_action` | Info, logs, start, stop, restart or update an add-on |
+| `ha_addon_action` | Info, logs, stats, start, stop, update, install an add-on; change its options without losing the rest |
 | `ha_download` | Fetch any endpoint and write the result to the `share` folder |
 | `ha_upload` | Send a file from `share` to an endpoint as a multipart upload |
 | `ha_supervisor` | Any Supervisor API call: host, OS, backups, network, store |
@@ -245,7 +273,7 @@ Found a vulnerability? See [SECURITY.md](SECURITY.md) — please do not open a p
   ┌───────────┐   HTTP+Bearer  ┌──────────────────┐  Supervisor ┌──────────────┐
   │ Claude,   │ ─────────────► │ server.py        │  token      │ Core REST    │
   │ or any    │   /mcp  /sse   │ JSON-RPC ◄─► HA  │ ──────────► │ Core WS      │
-  │ MCP host  │ ◄───────────── │ 26 tools         │             │ Supervisor   │
+  │ MCP host  │ ◄───────────── │ 40 tools         │             │ Supervisor   │
   └───────────┘                └────────┬─────────┘             └──────────────┘
                                         │ large or binary responses,
                                         │ backups of every change

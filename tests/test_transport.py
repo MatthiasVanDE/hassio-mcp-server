@@ -134,7 +134,7 @@ def main():
     print("error handling")
     _, body = post("/mcp", "not-an-object", TOKEN)
     check("a non-object body is an invalid request", json.loads(body)["error"]["code"], -32600)
-    _, body = post("/mcp", {"jsonrpc": "2.0", "id": 6, "method": "resources/list"}, TOKEN)
+    _, body = post("/mcp", {"jsonrpc": "2.0", "id": 6, "method": "sampling/createMessage"}, TOKEN)
     check("an unsupported method is reported", json.loads(body)["error"]["code"], -32601)
     _, body = post("/mcp", {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
                             "params": {"name": "nope", "arguments": {}}}, TOKEN)

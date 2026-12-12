@@ -4,7 +4,60 @@ All notable changes to this add-on are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 2.3.0 — 2026-12-12
+
+From 26 tools to 40, plus prompts, resources and completion: nearly everything an
+administrator does in the UI is now within reach of a tool, and every change made
+through one can be undone.
+
+### Added
+
+- **`ha_actions`**: search every action (service) by words, in English and in Home
+  Assistant's own language, with its fields — required, example, section, selector —
+  what it can target and whether it returns data. The answer to "which fields does
+  this take" before calling it.
+- **`ha_integration`**: the config entries with their state, devices and entities;
+  search what can be added (helpers included); reload, enable, disable, delete,
+  title and polling settings, diagnostics to the share folder, debug logging per
+  integration.
+- **`ha_flow`**: the dialogs of the UI, step by step — set up an integration or a
+  helper (template, utility meter, threshold, …), change its options, reconfigure it,
+  add a subentry, fix a repair. Each step comes with what its fields mean, in Home
+  Assistant's words.
+- **`ha_repairs`** (with the explanation the UI shows; ignore, fix), **`ha_updates`**
+  (release notes, install a version with a backup first, skip), **`ha_backup`** (Home
+  Assistant's backups on every location: create, delete, restore with confirmation,
+  encrypted with the automatic backups' key), **`ha_system`** (system health, core
+  configuration, reload, restart, Labs, and what takes the space in the database).
+- **`ha_blueprint`** (list, read with what uses it, import from a URL, substitute,
+  delete), **`ha_energy`** (the Energy dashboard's configuration and its problems),
+  **`ha_assist`** (how Assist understands a sentence, without acting on it),
+  **`ha_marketplace`** (what HACS became in 2026.11), **`ha_calendar`**, **`ha_todo`**
+  and **`ha_fire_event`**.
+- **`ha_registry` can change what it lists**: an entity's name, aliases, area, labels,
+  categories, hidden or disabled state, and its entity id (the answer lists what still
+  refers to the old one); a device's name, area and labels; areas, floors, labels and
+  categories created, changed and deleted; orphaned devices removed. Every change is
+  backed up first.
+- `ha_service` targets devices, areas, floors and labels, and an action that only works
+  with a response gets one without asking.
+- `ha_template` tests a condition against the current state and validates triggers,
+  conditions and actions before they are saved.
+- `ha_statistics` finds statistic ids by words and lists the recorder's statistics
+  problems.
+- `ha_config_*` handles zones, people and NFC tags.
+- `ha_dashboard` creates, saves and deletes dashboards and manages custom resources;
+  `ha_addon_action` gives stats, changelog and documentation, installs from the store,
+  and changes options without losing the ones not named; `ha_expose` lists what is
+  exposed and reaches Alexa and Google Assistant too.
+- **Prompts**: `diagnose`, `debug_automation`, `create_automation`, `cleanup`,
+  `explain_entity` and `assist_check`, offered by clients as slash commands.
+- **Resources**: the overview, repairs, updates, errors and integrations, and templates
+  for an entity, an automation, a script, a history, a dashboard and a file, with
+  completion of their arguments.
+- Every tool has a title and the `idempotentHint` and `openWorldHint` annotations; the
+  server announces a title, a website and an icon.
+- The read-only token may use the reading actions of every new tool.
 
 ### Fixed
 

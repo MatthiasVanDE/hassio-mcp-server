@@ -86,6 +86,7 @@ jobs:
         run: |
           python tests/test_transport.py
           python tests/test_tools.py
+          python tests/test_features.py
 
   build:
     name: Build ${{ matrix.arch }}
