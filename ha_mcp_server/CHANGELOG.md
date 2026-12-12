@@ -109,6 +109,10 @@ through one can be undone.
 
 ### Security
 
+- **Credentials could end up in the add-on's log.** At `log_level: debug` the arguments
+  of every call were logged: a password in `config_json`, in a file written with
+  `ha_file`, or in an add-on's options. That log is readable with the read-only token.
+  Arguments that can carry one are now logged by their size only.
 - **The read-only token could change things.** `ha_ws` let a `type` in `params_json`
   replace the command that had been checked, so `config/area_registry/list` with
   `{"type": "call_service", ...}` called a service. `ha_rest` with an empty `method`

@@ -114,7 +114,7 @@ anything. Leave it empty to disable. A client using it:
   `ha_template`, `ha_actions`, `ha_config_get`, `ha_check_config`, `ha_camera`,
   `ha_addons`);
 - may use the actions of the other tools that only read: `ha_registry` list/get,
-  `ha_integration` list/get/available, `ha_flow` list/get, `ha_repairs` list,
+  `ha_integration` list/get/available, `ha_flow` list, `ha_repairs` list,
   `ha_updates` list/release_notes, `ha_backup` list/details/config, `ha_system`
   health/config/database/labs, `ha_energy` get/solar_forecast, `ha_assist`
   debug/agents/pipelines (debug only shows how a sentence is understood), `ha_marketplace`
@@ -389,10 +389,11 @@ once, because the work happens in Home Assistant instead of in the model's conte
 
 The same tool tests and checks automation logic before it is saved:
 
-- `condition_json` — a condition, or a list of them, evaluated against the current
-  state: `{"result": true}`.
+- `condition_json` — a condition, or a list of them (all must hold), evaluated against
+  the current state: `{"result": true}`.
 - `validate_json` — an object with `triggers`, `conditions` and/or `actions` (the
-  singular spellings work too), validated the way saving would, each with its errors.
+  singular spellings work too, and so does a whole automation), validated the way
+  saving would, each with its errors.
 
 ```json
 {"template": "{{ states.sensor | selectattr('state','gt','30') | map(attribute='entity_id') | list }}"}
@@ -712,14 +713,21 @@ Assistant's.
 The Marketplace (what HACS became in Home Assistant 2026.11). `action`: `list`
 (default; `query`, `category`, `installed`, `updates`), `info`, `releases`, `install`
 (`version`; `replace_built_in` to allow replacing a built-in integration), `uninstall`,
-`add` and `remove` a custom repository, `status`. An integration takes effect after a
-restart.
+`add` and `remove` a custom repository, `status`. `repository` is the id from `list`, or
+`owner/name`. An integration takes effect after a restart.
+
+The Marketplace asks every user once to accept that what it installs is not reviewed
+by Home Assistant. This add-on talks to Home Assistant as a user of its own, so the
+first `install` or `add` answers that the warning is not accepted; repeat it with
+`accept_warning: true` once you agree. Adding a custom repository also needs the
+Marketplace connected to GitHub.
 
 #### `ha_calendar`
 
 `action`: `list`, `events` (default; all calendars or `entity_id`, from `start` for
 `days`, default now and 7), `create`, `update`, `delete`. An event has `summary`,
-`start`, `end` (a date for all day), `description`, `location` and `rrule`;
+`start`, `end` (a date for all day), `description`, `location` and `rrule`; `update`
+replaces the whole event, so it needs `summary`, `start` and `end` too;
 `recurrence_id` and `recurrence_range` address occurrences of a recurring one.
 
 #### `ha_todo`

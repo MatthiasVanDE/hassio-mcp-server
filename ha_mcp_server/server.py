@@ -316,13 +316,17 @@ def t_template(a):
     variables = _json_arg(a, "variables_json", {})
     if a.get("condition_json"):
         cond = _json_arg(a, "condition_json")
+        if isinstance(cond, list):
+            cond = {"condition": "and", "conditions": cond}
         return ws_cmd("test_condition", {"condition": cond, **({"variables": variables} if variables else {})})
     if a.get("validate_json"):
         cfg = _json_arg(a, "validate_json")
         if isinstance(cfg, dict):
             # Home Assistant only takes the plural keys here; configurations still say trigger, condition, action.
+            # A whole automation may be passed: only these three parts are validated.
             cfg = {({"trigger": "triggers", "condition": "conditions", "action": "actions"}.get(k, k)): v
                    for k, v in cfg.items()}
+            cfg = {k: v for k, v in cfg.items() if k in ("triggers", "conditions", "actions")}
         if not isinstance(cfg, dict) or not set(cfg) & {"triggers", "conditions", "actions"}:
             return {"error": "validate_json is an object with triggers, conditions and/or actions"}
         return ws_cmd("validate_config", cfg)
@@ -681,6 +685,9 @@ def _helper_save(k, oid, cfg):
     fields = {key: v for key, v in cfg.items() if key not in ("id", "type")}
     cur = _helper_find(items, k, oid)
     if cur is None:
+        if k == "tag" and oid and not fields.get("tag_id"):
+            # A tag's id is what is written on it; Home Assistant does not choose one from the name.
+            fields["tag_id"] = oid.split(".", 1)[1] if oid.startswith("tag.") else oid
         res = ws_cmd(f"{k}/create", fields)
         if not isinstance(res, dict) or res.get("error"):
             return res
@@ -930,6 +937,12 @@ def t_addons(a):
 
 def t_addon_action(a):
     action, slug = a["action"], a["slug"].strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", slug):
+        return {"error": f"{slug!r} is not an add-on slug; ha_addons lists them"}
+    if action in ("stop", "uninstall") and slug != "self":
+        me = sup("GET", "/addons/self/info").get("body")
+        if isinstance(me, dict) and (me.get("data") or {}).get("slug") == slug:
+            slug = "self"
     if action == "info":
         return sup("GET", f"/addons/{slug}/info")
     if action == "logs":
@@ -1943,6 +1956,14 @@ def translations(category, integration=None, config_flow=None, english=False):
     return {**english, **cached(f"{key}:{lang}", 600, lambda: fetch(lang))}
 
 
+def _seg(value):
+    """A value as one segment of a URL path: it cannot add a segment or a query."""
+    return urllib.parse.quote(str(value).strip(), safe="")
+
+
+DOMAIN_RE = re.compile(r"^[a-z0-9_]+$")
+
+
 def _csv(value):
     if isinstance(value, list):
         return [str(x).strip() for x in value if str(x).strip()]
@@ -2061,7 +2082,7 @@ def t_actions(a):
 
 # ------------------------------------------------------------- ha_fire_event
 def t_fire_event(a):
-    return core("POST", f"/events/{a['event_type'].strip()}", _json_arg(a, "data_json", {}))
+    return core("POST", f"/events/{_seg(a['event_type'])}", _json_arg(a, "data_json", {}))
 
 
 # ------------------------------------------------------------------ ha_registry
@@ -2154,16 +2175,11 @@ def t_registry(a):
         return dict(out, updated=res, backup=saved)
     if action == "delete":
         if what == "devices":
-            entries = current.get("config_entries") or []
-            results = {e: ws_cmd("config/device_registry/remove_config_entry",
-                                 {"device_id": item_id, "config_entry_id": e}) for e in entries}
-            errors = {e: r for e, r in results.items() if isinstance(r, dict) and r.get("error")}
-            out = {"removed": not errors, "backup": saved}
-            if errors:
-                out["errors"] = errors
-                out["note"] = ("An integration only lets a device go when it no longer knows it; a device "
-                               "that is still connected comes back.")
-            return out
+            res = ws_cmd("config/device_registry/remove", {"device_id": item_id})
+            if isinstance(res, dict) and res.get("error"):
+                return dict(res, backup=saved, note="An integration only lets a device go when it no longer "
+                                                    "knows it; a device that is still connected comes back.")
+            return {"removed": item_id, "backup": saved}
         cmd_name = "remove" if what == "entities" else "delete"
         res = ws_cmd(f"{cmd}/{cmd_name}", {key: item_id, **scope_arg})
         if isinstance(res, dict) and res.get("error"):
@@ -2235,14 +2251,15 @@ def t_integration(a):
         if isinstance(devs, list):
             out["devices"] = [{"id": d["id"], "name": d.get("name_by_user") or d.get("name"),
                                "area_id": d.get("area_id"), "disabled_by": d.get("disabled_by")}
-                              for d in devs if entry_id in (d.get("config_entries") or [])]
+                              for d in devs if d.get("config_entry_id") == entry_id
+                              or entry_id in (d.get("config_entries") or [])]
         if isinstance(ents, list):
             mine = [x for x in ents if x.get("config_entry_id") == entry_id]
             out["entities"] = {"count": len(mine), "disabled": sum(1 for x in mine if x.get("disabled_by")),
                                "entity_ids": [x["entity_id"] for x in mine][:200]}
         return out
     if action == "reload":
-        return core("POST", f"/config/config_entries/entry/{entry_id}/reload")
+        return core("POST", f"/config/config_entries/entry/{_seg(entry_id)}/reload")
     if action in ("enable", "disable"):
         return ws_cmd("config_entries/disable",
                       {"entry_id": entry_id, "disabled_by": None if action == "enable" else "user"})
@@ -2257,13 +2274,13 @@ def t_integration(a):
     if action == "delete":
         entry = ws_cmd("config_entries/get_single", {"entry_id": entry_id})
         saved = backup(f"config_entry_{entry_id}.json", json.dumps(entry, ensure_ascii=False, indent=1))
-        res = core("DELETE", f"/config/config_entries/entry/{entry_id}")
+        res = core("DELETE", f"/config/config_entries/entry/{_seg(entry_id)}")
         res["backup"] = saved
         res["note"] = ("The backup records what the entry was; it cannot restore it. Setting the integration up "
                        "again (ha_flow) creates a new entry.")
         return res
     if action == "diagnostics":
-        r = _http(CORE_REST, "GET", f"/diagnostics/config_entry/{entry_id}", timeout=120)
+        r = _http(CORE_REST, "GET", f"/diagnostics/config_entry/{_seg(entry_id)}", timeout=120)
         body = r.get("body")
         if r.get("status") != 200:
             return r
@@ -2277,7 +2294,7 @@ def t_integration(a):
         domain = (entry.get("config_entry") or entry).get("domain") if isinstance(entry, dict) else None
         if not domain:
             return {"error": f"no config entry {entry_id!r}", "detail": entry}
-        level = (a.get("level") or "debug").lower()
+        level = (a.get("level") or "debug").upper()
         return ws_cmd("logger/integration_log_level", {"integration": domain, "level": level,
                                                        "persistence": a.get("persistence") or "once"})
     return {"error": f"unknown action {action!r}"}
@@ -2386,6 +2403,7 @@ def t_flow(a):
         return _flow_answer(kind, core("POST", base, body))
     if not flow_id:
         return {"error": "flow_id is required"}
+    flow_id = _seg(flow_id)
     if action == "get":
         return _flow_answer(kind, core("GET", f"{base}/{flow_id}"))
     if action == "step":
@@ -2522,7 +2540,8 @@ def t_backup(a):
     if action == "config":
         return {"config": ws_cmd("backup/config/info"), "locations": ws_cmd("backup/agents/info")}
     if action == "create":
-        if not (a.get("name") or a.get("locations") or a.get("include_addons") or a.get("database") is False):
+        if not (a.get("name") or a.get("locations") or a.get("include_addons") or a.get("include_folders")
+                or a.get("database") is False):
             res = ws_cmd("backup/generate_with_automatic_settings")
         else:
             cfg = ws_cmd("backup/config/info")
@@ -2743,6 +2762,8 @@ def t_system(a):
             return core("POST", "/services/homeassistant/reload_core_config", {})
         if target == "themes":
             return core("POST", "/services/frontend/reload_themes", {})
+        if not DOMAIN_RE.match(target):
+            return {"error": "target is all, core, themes or an integration domain such as automation"}
         return core("POST", f"/services/{target}/reload", {})
     if action == "restart":
         if not a.get("skip_config_check"):
@@ -2863,10 +2884,20 @@ def t_marketplace(a):
     if action == "add":
         if not (a.get("repository") and a.get("category")):
             return {"error": "add needs repository (owner/name or URL) and category"}
-        return ws_cmd("marketplace/repositories/add", {"repository": a["repository"], "category": a["category"]})
+        return _market_warned(a, "marketplace/repositories/add",
+                              {"repository": a["repository"], "category": a["category"]})
     repo = str(a.get("repository") or "").strip()
     if not repo:
         return {"error": "repository (its id from action=list) is required"}
+    if "/" in repo:
+        # owner/name or a URL: the commands want the repository's id.
+        repos = ws_cmd("marketplace/repositories/list")
+        name = repo.rstrip("/").removesuffix(".git").split("github.com/")[-1].casefold()
+        hit = next((r for r in repos if str(r.get("full_name", "")).casefold() == name), None) \
+            if isinstance(repos, list) else None
+        if hit is None:
+            return {"error": f"no repository {repo!r} in the Marketplace; add a custom one with action=add"}
+        repo = str(hit.get("id"))
     if action == "info":
         return ws_cmd("marketplace/repository/info", {"repository_id": repo})
     if action == "releases":
@@ -2877,7 +2908,7 @@ def t_marketplace(a):
             params["version"] = a["version"]
         if a.get("replace_built_in"):
             params["confirm_replace_built_in"] = True
-        res = ws_cmd("marketplace/repository/install", params)
+        res = _market_warned(a, "marketplace/repository/install", params)
         if isinstance(res, dict) and not res.get("error"):
             res = dict(res, note="An integration takes effect after a restart of Home Assistant; a card or theme "
                                  "after reloading the browser.")
@@ -2888,6 +2919,27 @@ def t_marketplace(a):
     if action == "remove":
         return ws_cmd("marketplace/repositories/remove", {"repository": repo})
     return {"error": f"unknown action {action!r}"}
+
+
+def _market_warned(a, cmd, params):
+    """A Marketplace command that needs its warning accepted, which happens once per user.
+
+    This add-on talks to Home Assistant as a user of its own, which has not accepted
+    it. Accepting is the user's decision, so it happens only with accept_warning.
+    """
+    if a.get("accept_warning"):
+        accepted = ws_cmd("marketplace/warning/accept")
+        if isinstance(accepted, dict) and accepted.get("error"):
+            return accepted
+    res = ws_cmd(cmd, params)
+    if isinstance(res, dict) and "warning_not_accepted" in json.dumps(res.get("error")):
+        return {"error": "The Marketplace asks once whether you accept that what it installs is not reviewed by "
+                         "Home Assistant and can harm the installation. This add-on uses a user of its own, which "
+                         "has not accepted it yet. Ask the user; if they agree, repeat with accept_warning=true."}
+    if isinstance(res, dict) and "github_not_connected" in json.dumps(res.get("error")):
+        return {"error": "Adding a custom repository needs the Marketplace connected to GitHub (Settings > "
+                         "Marketplace)."}
+    return res
 
 
 # ------------------------------------------------------------------- ha_calendar
@@ -2915,7 +2967,7 @@ def t_calendar(a):
                                               if isinstance(c, dict)]
         out = {}
         for cal in cals:
-            res = core("GET", f"/calendars/{cal}", params={"start": start.isoformat(), "end": end.isoformat()})
+            res = core("GET", f"/calendars/{_seg(cal)}", params={"start": start.isoformat(), "end": end.isoformat()})
             out[cal] = res.get("body") if res.get("status") == 200 else res
         return {"start": start.isoformat(), "end": end.isoformat(), "calendars": out}
     if not entity_id.startswith("calendar."):
@@ -2929,8 +2981,11 @@ def t_calendar(a):
         return {"error": "uid is required (from action=events)"}
     extra = {k: a[k] for k in ("recurrence_id", "recurrence_range") if a.get(k)}
     if action == "update":
-        return ws_cmd("calendar/event/update", {"entity_id": entity_id, "uid": a["uid"], "event": _event_body(a),
-                                               **extra})
+        ev = _event_body(a)
+        if not (ev.get("summary") and ev.get("dtstart") and ev.get("dtend")):
+            return {"error": "update replaces the event: give summary, start and end (and description, location, "
+                             "rrule if it has them), as action=events shows it"}
+        return ws_cmd("calendar/event/update", {"entity_id": entity_id, "uid": a["uid"], "event": ev, **extra})
     if action == "delete":
         return ws_cmd("calendar/event/delete", {"entity_id": entity_id, "uid": a["uid"], **extra})
     return {"error": f"unknown action {action!r}"}
@@ -3197,7 +3252,7 @@ TOOLS = {
     "subentry_type": S("subentry: the type, from ha_integration get."), "subentry_id": S("subentry: to change one."),
     "issue_id": S("repair: the issue, from ha_repairs."), "flow_id": S("step/get/abort: from start."),
     "input_json": S("step: the answers, as JSON; for a menu {\"next_step_id\": \"...\"}.")},
-   [], destructive=True, ro_actions={"list", "get"}, action_default="start"), t_flow),
+   [], destructive=True, ro_actions={"list"}, action_default="start"), t_flow),
  "ha_repairs": (T("Repairs: Home Assistant's list of issues to act on, with their explanation. ignore or "
    "unignore one; fix starts its repair flow (continue with ha_flow kind=repair).",
    {"action": E("What to do. Defaults to list.", ["list", "ignore", "unignore", "fix"]),
@@ -3210,7 +3265,7 @@ TOOLS = {
    {"action": E("What to do. Defaults to list.", ["list", "release_notes", "install", "skip", "clear_skipped"]),
     "entity_id": S("The update.* entity."), "all": B("list: also those that are up to date."),
     "version": S("install: a specific version."), "backup": B("install: make a backup first.")},
-   [], ro_actions={"list", "release_notes"}, action_default="list"), t_updates),
+   [], destructive=True, ro_actions={"list", "release_notes"}, action_default="list"), t_updates),
  "ha_backup": (T("Home Assistant's backups on every location (this device, Home Assistant Cloud, a network "
    "share): list with sizes and the automatic-backup state, details, config, create (with the automatic "
    "settings, or choosing name, locations, add-ons and folders), delete, restore (needs confirm=true).",
@@ -3234,13 +3289,13 @@ TOOLS = {
     "refresh": B("database: analyse the database now (which entities take the space); takes a while."),
     "domain": S("labs_update: the integration."), "feature": S("labs_update: the preview feature."),
     "enabled": B("labs_update: on or off. Defaults to true.")},
-   [], ro_actions={"health", "config", "database", "labs"}, action_default="health"), t_system),
+   [], destructive=True, ro_actions={"health", "config", "database", "labs"}, action_default="health"), t_system),
  "ha_energy": (T("The Energy dashboard's configuration: get (with the problems it reports), save (each key "
    "given replaces that list; backed up first), solar_forecast.",
    {"action": E("What to do. Defaults to get.", ["get", "save", "solar_forecast"]),
     "prefs_json": S("save: energy_sources, device_consumption, device_consumption_water and/or "
                     "device_consumption_gas.")},
-   [], ro_actions={"get", "solar_forecast"}, action_default="get"), t_energy),
+   [], destructive=True, ro_actions={"get", "solar_forecast"}, action_default="get"), t_energy),
  "ha_assist": (T("Assist, the voice assistant: debug shows how Assist would understand a sentence (which "
    "intent, which entities) without doing anything; process carries it out as if spoken; agents and "
    "pipelines list what is configured.",
@@ -3248,7 +3303,7 @@ TOOLS = {
     "text": S("debug/process: the sentence.", "zet het licht in de keuken aan"),
     "language": S("Defaults to Home Assistant's language."), "agent_id": S("process: another agent."),
     "conversation_id": S("process: continue a conversation.")},
-   [], ro_actions={"debug", "agents", "pipelines"}, action_default="debug"), t_assist),
+   [], destructive=True, ro_actions={"debug", "agents", "pipelines"}, action_default="debug"), t_assist),
  "ha_marketplace": (T("Home Assistant's Marketplace (what HACS became in 2026.11): list or search repositories "
    "(installed, with updates), info, releases, install (or another version), uninstall, add or remove a "
    "custom repository, status. An integration takes effect after a restart.",
@@ -3257,8 +3312,11 @@ TOOLS = {
     "query": S("list: words.", "dobiss"), "category": S("list/add: integration, plugin, theme, template, ..."),
     "installed": B("list: only installed."), "updates": B("list: only those with an update."),
     "limit": N("list: how many. Defaults to 25."),
-    "repository": S("Its id from list; add/remove: owner/name or URL."), "version": S("install: a version."),
-    "replace_built_in": B("install: allow replacing a built-in integration of the same domain.")},
+    "repository": S("Its id from list, or owner/name.", "MatthiasVanDE/ha-dobiss-nxt"),
+    "version": S("install: a version."),
+    "replace_built_in": B("install: allow replacing a built-in integration of the same domain."),
+    "accept_warning": B("install/add: accept the Marketplace's warning about unreviewed code, once the user has "
+                        "agreed.")},
    [], destructive=True, ro_actions={"list", "info", "releases", "status"}, action_default="list",
    open_world=True), t_marketplace),
  "ha_calendar": (T("Calendars: list them, events in a period (all calendars or one), create, update or delete "
@@ -3482,7 +3540,8 @@ def read_resource(uri):
 # --------------------------------------------------------------------- completion
 def complete(ref, argument):
     """Suggestions for a prompt argument or a resource template variable, by prefix."""
-    name, value = argument.get("name"), (argument.get("value") or "").casefold()
+    name, raw = argument.get("name"), str(argument.get("value") or "")
+    value = raw.casefold()
     states = None
     if name in ("automation", "entity_id", "id"):
         res = core("GET", "/states")
@@ -3501,7 +3560,7 @@ def complete(ref, argument):
             else ["lovelace"]
     elif name == "path" and file_mode() != "off":
         try:
-            full, rel = _resolve(os.path.dirname(value) if "/" in value else "")
+            full, rel = _resolve(os.path.dirname(raw) if "/" in raw else "")
             pool = [os.path.join(rel, n) if rel else n for n in sorted(os.listdir(full))
                     if not _refusal(os.path.join(rel, n) if rel else n, False)]
         except (ValueError, OSError):
@@ -3585,6 +3644,17 @@ def redact_text(text):
     return text
 
 
+# Arguments that may carry a password or a file's contents: a flow's answers, an
+# add-on's options, a backup's key. The log is readable with the read-only token
+# (ha_addon_action logs), so these are logged by size only.
+LOG_OPAQUE = re.compile(r"(_json|^content|^old_text|^new_text)$")
+
+
+def _loggable(args):
+    return {k: (f"<{len(str(v))} chars>" if isinstance(k, str) and (LOG_OPAQUE.search(k) or CREDENTIAL_KEY.search(k))
+                else v) for k, v in args.items()}
+
+
 def readonly_tool_visible(name):
     """What a read-only client sees in tools/list: everything it can use at least partly."""
     return TOOLS[name][0]["annotations"]["readOnlyHint"] or bool(TOOLS[name][0].get("_ro_actions")) or name in (
@@ -3664,7 +3734,7 @@ def handle_rpc(req, readonly=False):
             return {"jsonrpc": "2.0", "id": rid,
                     "result": {"content": [{"type": "text", "text": f"{name}: {problem}"}], "isError": True}}
         log(f"tool {name}{' (read-only)' if readonly else ''} "
-            f"{json.dumps(args, ensure_ascii=False)[:160]}", "debug")
+            f"{json.dumps(_loggable(args), ensure_ascii=False)[:160]}", "debug")
         refusal = readonly_refusal(name, args) if readonly else None
         if refusal:
             return {"jsonrpc": "2.0", "id": rid,
