@@ -169,10 +169,11 @@ def registry(tmp):
         "config/area_registry/list": [{"area_id": "keuken", "name": "Keuken"}],
         "config/area_registry/update": lambda p: p,
         "config/label_registry/create": lambda p: dict(p, label_id="vakantie"),
-        "config/device_registry/list": [{"id": "dev1", "config_entries": ["e1", "e2"]}],
-        "config/device_registry/remove_config_entry": lambda p: (
+        "config/device_registry/list": [{"id": "dev1", "config_entry_id": "e1"},
+                                        {"id": "dev2", "config_entry_id": "e2"}],
+        "config/device_registry/remove": lambda p: (
             {"error": {"code": "home_assistant_error", "message": "still in use"}}
-            if p["config_entry_id"] == "e2" else None),
+            if p["device_id"] == "dev2" else None),
         "search/related": {"automation": ["automation.koken"], "area": ["keuken"]},
     })
     m = load(tmp, ha)
@@ -198,10 +199,11 @@ def registry(tmp):
     out, _ = call(m, "ha_registry", {"action": "update", "id": "light.nergens", "changes_json": '{"name": "x"}'})
     check("an unknown entity is not updated", bool(out.get("error")) and not ha.asked("ws", "x"), True)
     out, _ = call(m, "ha_registry", {"action": "delete", "what": "devices", "id": "dev1"})
-    check("a device is removed from each of its integrations", len(ha.asked("ws",
-          "config/device_registry/remove_config_entry")), 2)
-    check("and an integration that holds on to it is reported", (out["removed"], list(out["errors"])),
-          (False, ["e2"]))
+    check("a device is removed with the command that replaced remove_config_entry",
+          (out["removed"], ha.asked("ws", "config/device_registry/remove")[-1][2]), ("dev1", {"device_id": "dev1"}))
+    out, _ = call(m, "ha_registry", {"action": "delete", "what": "devices", "id": "dev2"})
+    check("an integration that holds on to its device is reported", ("still in use" in str(out), "note" in out),
+          (True, True))
 
 
 def integrations_and_flows(tmp):
@@ -222,7 +224,8 @@ def integrations_and_flows(tmp):
         "config_entries/update": lambda p: p,
         "logger/integration_log_level": lambda p: None,
         "frontend/get_translations": lambda p: {"resources": tr},
-        "config/device_registry/list": [{"id": "d1", "name": "Atom", "config_entries": ["e1"]}],
+        "config/device_registry/list": [{"id": "d1", "name": "Atom", "config_entries": ["e1"]},
+                                        {"id": "d2", "name": "Kind", "config_entry_id": "e1"}],
         "config/entity_registry/list": [{"entity_id": "sensor.cop", "config_entry_id": "e1"},
                                         {"entity_id": "sensor.x", "config_entry_id": "e1", "disabled_by": "user"}],
     }, rest={
@@ -243,14 +246,15 @@ def integrations_and_flows(tmp):
     check("empty and false fields are left out", "disabled_by" in out["entries"][0], False)
     out, _ = call(m, "ha_integration", {"action": "get", "entry_id": "e1"})
     check("one entry with its devices and entities",
-          (out["devices"][0]["id"], out["entities"]["count"], out["entities"]["disabled"]), ("d1", 2, 1))
+          ([d["id"] for d in out["devices"]], out["entities"]["count"], out["entities"]["disabled"]),
+          (["d1", "d2"], 2, 1))
     out, _ = call(m, "ha_integration", {"action": "settings", "entry_id": "e1",
                                         "changes_json": '{"title": "Warmtepomp", "host": "1.2.3.4"}'})
     check("settings only passes what the entry itself holds", out, {"entry_id": "e1", "title": "Warmtepomp"})
     call(m, "ha_integration", {"action": "log_level", "entry_id": "e1"})
     check("the log level is set on the entry's integration",
           ha.asked("ws", "logger/integration_log_level")[-1][2],
-          {"integration": "esphome", "level": "debug", "persistence": "once"})
+          {"integration": "esphome", "level": "DEBUG", "persistence": "once"})
     ha.ws_answers["integration/descriptions"] = {
         "core": {"integration": {"rss_feed_template": {"name": "RSS feed template"}},
                  "helper": {"template": {"name": "Template", "config_flow": True}}},
@@ -517,18 +521,90 @@ def addons_dashboards(tmp):
     check("the default dashboard cannot be deleted", "default" in out["error"], True)
 
 
+def review_findings(tmp):
+    print("what the review of 2.3.0 found")
+    ha = FakeHA(ws={
+        "tag/list": [], "tag/create": lambda p: dict(p, id=p.get("tag_id")),
+        "backup/config/info": {"config": {"create_backup": {"agent_ids": ["hassio.local"]}}},
+        "backup/generate": lambda p: {"backup_job_id": "j"},
+        "marketplace/repositories/list": [{"id": "77", "full_name": "MatthiasVanDE/ha-dobiss-nxt"}],
+        "marketplace/repository/install": lambda p: {"error": {"code": "warning_not_accepted",
+                                                               "message": "warning_not_accepted"}},
+        "marketplace/warning/accept": lambda p: None,
+        "calendar/event/update": lambda p: None,
+        "test_condition": lambda p: {"result": True},
+        "validate_config": lambda p: {k: {"valid": True} for k in p},
+    })
+    m = load(tmp, ha)
+    m.LEVEL = 0
+    logged = []
+    m.log = lambda msg, level="info": logged.append(msg)
+    call(m, "ha_flow", {"action": "step", "flow_id": "f", "input_json": '{"username": "u", "password": "hunter2"}'})
+    call(m, "ha_backup", {"action": "restore", "backup_id": "b", "password": "hunter3"})
+    check("no password or flow answer reaches the debug log", any("hunter" in x for x in logged), False)
+
+    out, _ = call(m, "ha_config_save", {"kind": "tag", "object_id": "04A1B2C3", "config_json": '{"name": "Voordeur"}'})
+    check("a new tag gets the id written on it", ha.asked("ws", "tag/create")[-1][2],
+          {"name": "Voordeur", "tag_id": "04A1B2C3"})
+    call(m, "ha_backup", {"action": "create", "include_folders": "share"})
+    check("folders alone make a chosen backup", ha.asked("ws", "backup/generate")[-1][2]["include_folders"],
+          ["share"])
+
+    out, _ = call(m, "ha_marketplace", {"action": "install", "repository": "MatthiasVanDE/ha-dobiss-nxt"})
+    check("owner/name is looked up", ha.asked("ws", "marketplace/repository/install")[-1][2]["repository"], "77")
+    check("an unaccepted warning says to ask the user", ("accept_warning=true" in out["error"],
+          ha.asked("ws", "marketplace/warning/accept")), (True, []))
+    call(m, "ha_marketplace", {"action": "install", "repository": "77", "accept_warning": True})
+    check("and accepts it only when told", len(ha.asked("ws", "marketplace/warning/accept")), 1)
+
+    out, _ = call(m, "ha_calendar", {"action": "update", "entity_id": "calendar.x", "uid": "1", "summary": "Nieuw"})
+    check("an update says it replaces the whole event", ("replaces" in out["error"],
+          ha.asked("ws", "calendar/event/update")), (True, []))
+
+    out, _ = call(m, "ha_system", {"action": "reload", "target": "homeassistant/restart?"})
+    check("a reload target cannot become another action", ("target" in out["error"], [s for s in ha.sent if
+          s[0] == "rest" and "restart" in s[2]]), (True, []))
+    out, _ = call(m, "ha_addon_action", {"slug": "self/options/config?", "action": "info"}, readonly=True)
+    check("a slug cannot reach another endpoint", ("not an add-on slug" in out["error"], ha.asked("sup", "x")),
+          (True, []))
+    ha.rest_answers[("SUP", "GET", "/addons/self/info")] = {"status": 200, "body": {"data": {"slug": "f728_mcp"}}}
+    call(m, "ha_addon_action", {"slug": "f728_mcp", "action": "stop"})
+    check("this add-on by its real slug does not stop itself either",
+          [s for s in ha.sent if s[0] == "sup" and s[1] == "POST"], [])
+    call(m, "ha_flow", {"action": "abort", "flow_id": "../../states"})
+    check("a flow id stays one path segment", ha.sent[-1][2], "/config/config_entries/flow/..%2F..%2Fstates")
+
+    call(m, "ha_template", {"condition_json": '[{"condition": "sun", "after": "sunset"}]'})
+    check("a list of conditions is tested as an and", ha.asked("ws", "test_condition")[-1][2]["condition"]["condition"],
+          "and")
+    out, _ = call(m, "ha_template", {"validate_json": '{"alias": "x", "mode": "single", "trigger": [], "actions": []}'})
+    check("a whole automation can be validated", sorted(out), ["actions", "triggers"])
+
+    os.makedirs(os.path.join(m.CONFIG_DIR, "Packages"))
+    open(os.path.join(m.CONFIG_DIR, "Packages", "Zwembad.yaml"), "w").write("x: 1\n")
+    m.OPTIONS = {"file_access": "read_only"}
+    got = rpc(m, "completion/complete", {"ref": {"type": "ref/resource", "uri": "ha://file/{path}"},
+                                         "argument": {"name": "path", "value": "Packages/zw"}})
+    check("a directory with capitals completes", got["result"]["completion"]["values"], ["Packages/Zwembad.yaml"])
+    tools = {t["name"]: t for t in rpc(m, "tools/list")["result"]["tools"]}
+    check("restart, install, process and save are marked destructive",
+          [n for n in ("ha_system", "ha_updates", "ha_assist", "ha_energy")
+           if not tools[n]["annotations"]["destructiveHint"]], [])
+
+
 def readonly(tmp):
     print("read-only token and the new tools")
     ha = FakeHA()
     m = load(tmp, ha)
-    allowed = [("ha_flow", {"action": "get", "flow_id": "f"}), ("ha_flow", {"action": "list"}),
+    allowed = [("ha_flow", {"action": "list"}),
                ("ha_registry", {}), ("ha_registry", {"action": "get", "id": "light.x"}),
                ("ha_integration", {"action": "available"}), ("ha_backup", {}), ("ha_todo", {}),
                ("ha_todo", {"entity_id": "todo.x"}), ("ha_expose", {}), ("ha_system", {"action": "labs"}),
                ("ha_assist", {"text": "x"}), ("ha_marketplace", {"action": "info", "repository": "1"}),
                ("ha_calendar", {}), ("ha_energy", {}), ("ha_updates", {"action": "release_notes",
                                                                        "entity_id": "update.x"})]
-    refused = [("ha_flow", {"handler": "template"}), ("ha_registry", {"action": "update", "id": "x"}),
+    refused = [("ha_flow", {"handler": "template"}), ("ha_flow", {"action": "get", "flow_id": "f"}),
+               ("ha_registry", {"action": "update", "id": "x"}),
                ("ha_integration", {"action": "delete", "entry_id": "e"}), ("ha_backup", {"action": "create"}),
                ("ha_todo", {"action": "add", "entity_id": "todo.x", "item": "x"}),
                ("ha_expose", {"entity_ids": "light.x"}), ("ha_system", {"action": "restart"}),
@@ -622,7 +698,8 @@ def protocol(tmp):
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         for test in (actions, registry, integrations_and_flows, repairs_updates, backups_blueprints_energy,
-                     system_assist_market, calendar_todo_template, addons_dashboards, readonly, protocol):
+                     system_assist_market, calendar_todo_template, addons_dashboards, review_findings, readonly,
+                     protocol):
             sub = os.path.join(tmp, test.__name__)
             os.makedirs(sub)
             test(sub)
