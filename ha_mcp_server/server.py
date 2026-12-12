@@ -476,18 +476,130 @@ def t_errorlog(a):
     return res
 
 
-KINDS = {"automation": "automation", "script": "script", "scene": "scene",
-         "input_boolean": "input_boolean", "input_number": "input_number",
-         "input_select": "input_select", "input_text": "input_text", "template": "template"}
+# Kinds with a REST configuration endpoint, /api/config/<kind>/config/<id>. Home
+# Assistant has that for these three and nothing else, and has no endpoint that lists
+# them: the list is built from their entities instead.
+CONFIG_KINDS = ("automation", "script", "scene")
+# Helpers created in the UI live in a storage collection with WebSocket commands of
+# their own -- <domain>/list, /create, /update, /delete -- and have no REST endpoint at
+# all. Asking /api/config/input_boolean/config/... has only ever produced a 404.
+HELPER_KINDS = ("input_boolean", "input_number", "input_select", "input_text", "input_datetime",
+                "input_button", "counter", "timer", "schedule")
+KIND_NAMES = list(CONFIG_KINDS + HELPER_KINDS)
+
+
+def _kind_refusal(k):
+    """Why this kind cannot be read or written here, or None."""
+    if k in CONFIG_KINDS or k in HELPER_KINDS:
+        return None
+    if k == "template":
+        return {"error": "template helpers made in the UI are integrations (config entries), not a config "
+                         "object: change one under Settings > Devices & services > Helpers, or through "
+                         "ha_ws config_entries/options/flow. Templates in YAML are files: use ha_file."}
+    return {"error": f"unknown kind {k!r}; one of {', '.join(KIND_NAMES)}"}
+
+
+def _list_configs(k):
+    """Every automation, script or scene with the id its configuration is stored under.
+
+    Automations and scenes carry that id as an attribute; a script's is its object id.
+    One without an id comes from YAML outside automations.yaml or scenes.yaml, and the
+    configuration API cannot reach it.
+    """
+    states = core("GET", "/states")
+    if not isinstance(states.get("body"), list):
+        return states
+    items = []
+    for st in states["body"]:
+        eid = st["entity_id"]
+        if not eid.startswith(k + "."):
+            continue
+        attrs = st.get("attributes") or {}
+        oid = eid.split(".", 1)[1] if k == "script" else attrs.get("id")
+        items.append({"id": oid, "entity_id": eid, "name": attrs.get("friendly_name"), "state": st.get("state")})
+    out = {"kind": k, "count": len(items), "items": items}
+    if any(i["id"] is None for i in items):
+        out["note"] = ("Items without an id are defined in YAML elsewhere (a package, a !include) and cannot be "
+                       "read or saved here; find them with ha_file action=search.")
+    return out
+
+
+def _helper_find(items, k, oid):
+    """The helper with this id; the entity id (input_boolean.x) is understood as well."""
+    want = oid.split(".", 1)[1] if oid.startswith(k + ".") else oid
+    return next((i for i in items if isinstance(i, dict) and i.get("id") == want), None)
+
+
+def _helper_items(k):
+    items = ws_cmd(f"{k}/list")
+    return (items, None) if isinstance(items, list) else (None, items)
 
 
 def t_cfg_get(a):
-    k = KINDS.get(a["kind"], a["kind"])
-    return core("GET", f"/config/{k}/config/{a['object_id']}" if a.get("object_id") else f"/config/{k}/config")
+    k = (a.get("kind") or "").strip()
+    oid = (a.get("object_id") or "").strip()
+    refusal = _kind_refusal(k)
+    if refusal:
+        return refusal
+    if k in HELPER_KINDS:
+        items, err = _helper_items(k)
+        if err is not None:
+            return err
+        if not oid:
+            return {"kind": k, "count": len(items), "items": items}
+        return _helper_find(items, k, oid) or {"error": f"no {k} helper with id {oid!r}",
+                                               "ids": [i.get("id") for i in items]}
+    if not oid:
+        return _list_configs(k)
+    return core("GET", f"/config/{k}/config/{oid}")
+
+
+def _helper_save(k, oid, cfg):
+    """Create a helper, or replace an existing one, through its storage collection.
+
+    Home Assistant chooses the id of a new helper itself, from its name; an object_id
+    that does not exist yet therefore means "create", and the answer says which id the
+    helper got.
+    """
+    if not isinstance(cfg, dict):
+        return {"error": "config_json must be a JSON object"}
+    items, err = _helper_items(k)
+    if err is not None:
+        return {"error": f"not saved: the {k} helpers could not be read", "detail": err}
+    # `id` names the item and `type` the command; neither is part of the configuration.
+    fields = {key: v for key, v in cfg.items() if key not in ("id", "type")}
+    cur = _helper_find(items, k, oid)
+    if cur is None:
+        res = ws_cmd(f"{k}/create", fields)
+        if not isinstance(res, dict) or res.get("error"):
+            return res
+        out = {"created": f"{k}.{res.get('id')}", "id": res.get("id"), "config": res}
+        if oid and res.get("id") != oid:
+            out["note"] = f"Home Assistant chose the id from the name: it is {res.get('id')!r}, not {oid!r}."
+        return out
+    saved = backup(f"{k}_{cur['id']}.json", json.dumps(cur, ensure_ascii=False, indent=2))
+    res = ws_cmd(f"{k}/update", dict(fields, **{f"{k}_id": cur["id"]}))
+    if not isinstance(res, dict) or res.get("error"):
+        return dict(res, backup=saved) if isinstance(res, dict) else res
+    return {"updated": f"{k}.{cur['id']}", "id": cur["id"], "config": res, "backup": saved}
+
+
+def _helper_delete(k, oid):
+    items, err = _helper_items(k)
+    if err is not None:
+        return {"error": f"not deleted: the {k} helpers could not be read", "detail": err}
+    cur = _helper_find(items, k, oid)
+    if cur is None:
+        return {"error": f"no {k} helper with id {oid!r}", "ids": [i.get("id") for i in items]}
+    saved = backup(f"{k}_{cur['id']}.json", json.dumps(cur, ensure_ascii=False, indent=2))
+    res = ws_cmd(f"{k}/delete", {f"{k}_id": cur["id"]})
+    if isinstance(res, dict) and res.get("error"):
+        return dict(res, backup=saved)
+    return {"deleted": f"{k}.{cur['id']}", "backup": saved}
 
 
 def _cfg_backup(k, oid):
-    """Back up the current version of an automation, script, scene or helper.
+    """Back up the current version of an automation, script or scene.
 
     Returns (path or None, error or None). A 404 simply means there is nothing yet
     to back up; any other failure to read it blocks the write, because then the
@@ -503,8 +615,13 @@ def _cfg_backup(k, oid):
 
 
 def t_cfg_save(a):
-    k = KINDS.get(a["kind"], a["kind"])
+    k = (a.get("kind") or "").strip()
+    refusal = _kind_refusal(k)
+    if refusal:
+        return refusal
     cfg = json.loads(a["config_json"])
+    if k in HELPER_KINDS:
+        return _helper_save(k, a["object_id"].strip(), cfg)
     saved, err = _cfg_backup(k, a["object_id"])
     if err:
         return err
@@ -519,7 +636,12 @@ def t_cfg_save(a):
 
 
 def t_cfg_del(a):
-    k = KINDS.get(a["kind"], a["kind"])
+    k = (a.get("kind") or "").strip()
+    refusal = _kind_refusal(k)
+    if refusal:
+        return refusal
+    if k in HELPER_KINDS:
+        return _helper_delete(k, a["object_id"].strip())
     saved, err = _cfg_backup(k, a["object_id"])
     if err:
         return err
@@ -1526,18 +1648,21 @@ TOOLS = {
     "return_response": B("true for services that return data."),
     "skip_config_check": B("Restart even if the configuration check fails.")},
    ["domain", "service"]), t_service),
- "ha_config_get": (T("Read the configuration of an automation, script, scene or helper.",
-   {"kind": S("automation, script, scene, input_boolean, input_number, input_select, input_text or template."),
-    "object_id": S("Object id. Omit to list them all.")}, ["kind"], ro=True), t_cfg_get),
- "ha_config_save": (T("Create an automation, script, scene or helper, or overwrite an existing one. "
+ "ha_config_get": (T("Read the configuration of an automation, script, scene or UI helper (input_*, counter, "
+   "timer, schedule). Without object_id: every one of that kind with its id.",
+   {"kind": E("Kind of object.", KIND_NAMES),
+    "object_id": S("Object id (for a helper the entity id works too). Omit to list them all.")},
+   ["kind"], ro=True), t_cfg_get),
+ "ha_config_save": (T("Create an automation, script, scene or UI helper, or overwrite an existing one. "
    "CAUTION: this replaces the ENTIRE configuration; read it with ha_config_get first. The previous version "
    "is backed up first, and for automations and scripts the answer lists entities or services that do not "
-   "exist and constructs a native trigger or condition would express better.",
-   {"kind": S("Kind of object."), "object_id": S("Object id. A new unique id creates a new object."),
-    "config_json": S("The complete configuration as JSON text.")},
+   "exist and constructs a native trigger or condition would express better. A new helper gets its id from "
+   "its name; the answer says which.",
+   {"kind": E("Kind of object.", KIND_NAMES), "object_id": S("Object id. A new unique id creates a new object."),
+    "config_json": S("The complete configuration as JSON text.", '{"name": "Vakantiemodus", "icon": "mdi:airplane"}')},
    ["kind", "object_id", "config_json"]), t_cfg_save),
- "ha_config_delete": (T("Delete an automation, script, scene or helper. It is backed up first.",
-   {"kind": S("Kind of object."), "object_id": S("Object id.")}, ["kind", "object_id"],
+ "ha_config_delete": (T("Delete an automation, script, scene or UI helper. It is backed up first.",
+   {"kind": E("Kind of object.", KIND_NAMES), "object_id": S("Object id.")}, ["kind", "object_id"],
    destructive=True), t_cfg_del),
  "ha_check_config": (T("Check the YAML configuration the way Settings > System > Restart does. Run it after "
    "editing a YAML file and before restarting.", {}, [], ro=True), t_check_config),
@@ -1657,12 +1782,26 @@ INSTRUCTIONS = """This server is a Home Assistant installation, with full admini
 
 
 # ---------------------------------------------------------------------- JSON-RPC
+# The MCP revisions this server can answer in, newest first. For a server that only
+# offers tools over a stateless transport they differ in nothing it has to do. A client
+# asking for one of them gets it; any other request -- a revision newer than this list,
+# or none at all -- gets the newest, and the client decides whether it can work with
+# that. Echoing back whatever was asked, as this server used to, claims support for
+# revisions it has never seen.
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+
+def negotiate(params):
+    asked = (params or {}).get("protocolVersion") if isinstance(params, dict) else None
+    return asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
+
+
 def handle_rpc(req, readonly=False):
     """Return a response dict, or None for a notification."""
     method, rid = req.get("method"), req.get("id")
     if method == "initialize":
         return {"jsonrpc": "2.0", "id": rid, "result": {
-            "protocolVersion": req.get("params", {}).get("protocolVersion", "2024-11-05"),
+            "protocolVersion": negotiate(req.get("params")),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "home-assistant-api", "version": VERSION},
             "instructions": INSTRUCTIONS + ("\n- This connection is READ-ONLY: calls that would change "
@@ -1676,12 +1815,13 @@ def handle_rpc(req, readonly=False):
             "tools": [{"name": n, **spec} for n, (spec, _) in TOOLS.items()
                       if not readonly or readonly_tool_visible(n)]}}
     if method == "tools/call":
-        p = req.get("params", {})
+        p = req.get("params") if isinstance(req.get("params"), dict) else {}
         name = p.get("name")
         args = p.get("arguments") or {}
         if name not in TOOLS:
+            # -32602, invalid params: the method exists, the tool named in it does not.
             return {"jsonrpc": "2.0", "id": rid,
-                    "error": {"code": -32601, "message": f"unknown tool: {name}"}}
+                    "error": {"code": -32602, "message": f"unknown tool: {name}"}}
         log(f"tool {name}{' (read-only)' if readonly else ''} "
             f"{json.dumps(args, ensure_ascii=False)[:160]}", "debug")
         refusal = readonly_refusal(name, args) if readonly else None
@@ -1749,10 +1889,12 @@ class Handler(BaseHTTPRequestHandler):
             return "readonly"
         return None
 
-    def _send(self, code, body=b"", ctype="application/json"):
+    def _send(self, code, body=b"", ctype="application/json", headers=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -1769,7 +1911,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._deny()
         if path == "/sse":
             return self._sse(access == "readonly")
+        if path == "/mcp":
+            return self._post_only()
         self._send(404, b'{"error":"unknown path"}')
+
+    def do_DELETE(self):
+        if not self._auth_ok():
+            return self._deny()
+        if urllib.parse.urlparse(self.path).path == "/mcp":
+            return self._post_only()
+        self._send(404, b'{"error":"unknown path"}')
+
+    def _post_only(self):
+        """GET /mcp opens a stream for messages from the server, DELETE /mcp ends a session.
+
+        This server is stateless and never sends anything of its own accord, so it has
+        neither. The streamable HTTP transport says to answer that with 405; clients
+        read it as "no stream here" and carry on, where a 404 is reported as an error.
+        """
+        self._send(405, b'{"error":"this endpoint only takes POST"}', headers={"Allow": "POST"})
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)

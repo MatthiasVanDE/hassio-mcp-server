@@ -376,16 +376,25 @@ fails; pass `skip_config_check: true` if you are certain.
 
 #### `ha_config_get` · `ha_config_save` · `ha_config_delete`
 
-Read, write and remove automations, scripts, scenes and helpers. `kind` is one of
-`automation`, `script`, `scene`, `input_boolean`, `input_number`, `input_select`,
-`input_text`, `template`.
+Read, write and remove automations, scripts, scenes and the helpers you create in the
+UI. `kind` is one of `automation`, `script`, `scene`, `input_boolean`, `input_number`,
+`input_select`, `input_text`, `input_datetime`, `input_button`, `counter`, `timer`,
+`schedule`.
 
-- `ha_config_get` with `kind` only lists everything of that kind; add `object_id` for
-  one.
+- `ha_config_get` with `kind` only lists everything of that kind with its id; add
+  `object_id` for one. An automation or scene listed without an id is defined in YAML
+  outside `automations.yaml` / `scenes.yaml` (a package, an `!include`); edit that file
+  with `ha_file` instead.
 - `ha_config_save` takes `kind`, `object_id` and `config_json`. **It replaces the
   entire configuration** — read the object first unless you are creating a new one. A
-  fresh `object_id` creates a new object.
-- `ha_config_delete` takes `kind` and `object_id`.
+  fresh `object_id` creates a new object. A new helper gets its id from its name, as
+  in the UI; the answer says which id that is.
+- `ha_config_delete` takes `kind` and `object_id`. For a helper the entity id
+  (`input_boolean.vakantiemodus`) works as well.
+
+Template helpers made in the UI are integrations rather than configuration objects;
+change those under *Settings › Devices & services › Helpers*. Templates in YAML are
+files: use `ha_file`.
 
 Both first save the current version to `share/ha-mcp/backups` and put its path in the
 answer as `backup`; if the current version cannot be read, nothing is changed.
