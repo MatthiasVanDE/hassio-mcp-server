@@ -169,6 +169,71 @@ def config_review(m):
     check("no backup possible means no save", "could not be read" in out["error"], True)
 
 
+def config_kinds(m):
+    print("listing configurations, and helpers through their own commands")
+    states = [{"entity_id": "automation.hal", "state": "on", "attributes": {"id": "1700", "friendly_name": "Hal"}},
+              {"entity_id": "automation.yaml_elders", "state": "on", "attributes": {"friendly_name": "Pakket"}},
+              {"entity_id": "script.rolluiken_dicht", "state": "off", "attributes": {"friendly_name": "Dicht"}},
+              {"entity_id": "light.keuken", "state": "on", "attributes": {}}]
+    calls = []
+
+    def core(method, path, body=None, params=None):
+        calls.append((method, path))
+        return {"status": 200, "body": states} if path == "/states" else {"status": 404, "body": "404: Not Found"}
+    m.core = core
+    out, _ = call(m, "ha_config_get", {"kind": "automation"})
+    check("automations are listed from their entities, not from an endpoint that does not exist",
+          [(i["id"], i["entity_id"]) for i in out["items"]],
+          [("1700", "automation.hal"), (None, "automation.yaml_elders")])
+    check("one without an id is explained", "YAML" in out["note"], True)
+    out, _ = call(m, "ha_config_get", {"kind": "script"})
+    check("a script's id is its object id", [i["id"] for i in out["items"]], ["rolluiken_dicht"])
+    check("and no REST call went to /config/<kind>/config", [c for c in calls if c[1] != "/states"], [])
+
+    store = [{"id": "vakantiemodus", "name": "Vakantiemodus", "icon": "mdi:airplane"}]
+    ws = []
+
+    def ws_cmd(cmd_type, params=None):
+        ws.append((cmd_type, params))
+        if cmd_type == "input_boolean/list":
+            return [dict(x) for x in store]
+        if cmd_type == "input_boolean/create":
+            return dict(params, id="gasten_thuis")
+        if cmd_type == "input_boolean/update":
+            return {k: v for k, v in params.items() if k != "input_boolean_id"} | {"id": params["input_boolean_id"]}
+        if cmd_type == "input_boolean/delete":
+            return None
+        return {"error": {"code": "unknown_command"}}
+    m.ws_cmd = ws_cmd
+    out, _ = call(m, "ha_config_get", {"kind": "input_boolean"})
+    check("helpers are listed through input_boolean/list", (out["count"], ws[-1][0]), (1, "input_boolean/list"))
+    out, _ = call(m, "ha_config_get", {"kind": "input_boolean", "object_id": "input_boolean.vakantiemodus"})
+    check("one helper, by id or entity id", out["name"], "Vakantiemodus")
+    out, _ = call(m, "ha_config_get", {"kind": "input_boolean", "object_id": "nope"})
+    check("an unknown helper says which ids exist", out["ids"], ["vakantiemodus"])
+
+    new = {"id": "x", "name": "Vakantie", "icon": "mdi:beach"}
+    out, _ = call(m, "ha_config_save", {"kind": "input_boolean", "object_id": "vakantiemodus",
+                                        "config_json": json.dumps(new)})
+    check("an existing helper is updated, by its own id", ws[-1], ("input_boolean/update", {
+        "name": "Vakantie", "icon": "mdi:beach", "input_boolean_id": "vakantiemodus"}))
+    check("after its old version was backed up", json.load(open(out["backup"]))["name"], "Vakantiemodus")
+    out, _ = call(m, "ha_config_save", {"kind": "input_boolean", "object_id": "gasten",
+                                        "config_json": json.dumps({"name": "Gasten thuis"})})
+    check("a new one is created", (ws[-1][0], out["id"]), ("input_boolean/create", "gasten_thuis"))
+    check("and the id Home Assistant chose is pointed out", "gasten_thuis" in out["note"], True)
+    out, _ = call(m, "ha_config_delete", {"kind": "input_boolean", "object_id": "vakantiemodus"})
+    check("delete goes through input_boolean/delete", ws[-1], ("input_boolean/delete",
+                                                              {"input_boolean_id": "vakantiemodus"}))
+    check("and leaves a backup", (out["deleted"], os.path.exists(out["backup"])), ("input_boolean.vakantiemodus", True))
+
+    out, res = call(m, "ha_config_get", {"kind": "template"})
+    check("a template helper is pointed elsewhere instead of answered with a 404",
+          ("config entries" in out["error"], res["isError"]), (True, True))
+    out, _ = call(m, "ha_config_save", {"kind": "zwembad", "object_id": "x", "config_json": "{}"})
+    check("an unknown kind names the valid ones", "input_boolean" in out["error"], True)
+
+
 def traces(m):
     print("traces")
     runs = [{"run_id": "1", "timestamp": {"start": "a"}, "state": "stopped", "trigger": "state of x"},
@@ -438,6 +503,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         files(m, tmp)
         config_review(m)
+        config_kinds(m)
         traces(m)
         dashboards(m)
     fresh = load()

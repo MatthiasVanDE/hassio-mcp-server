@@ -87,6 +87,31 @@ def main():
     check("initialize succeeds", status, 200)
     check("advertises tools", "tools" in json.loads(body)["result"]["capabilities"], True)
     check("reports its version", json.loads(body)["result"]["serverInfo"]["version"], m.VERSION)
+    check("a supported protocol version is kept", json.loads(body)["result"]["protocolVersion"], "2024-11-05")
+    for asked, want in (("2025-11-25", "2025-11-25"), ("2099-01-01", m.PROTOCOL_VERSIONS[0]),
+                        (None, m.PROTOCOL_VERSIONS[0])):
+        params = {"protocolVersion": asked} if asked else {}
+        _, body = post("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": params}, TOKEN)
+        check(f"asked {asked}, answered {want}", json.loads(body)["result"]["protocolVersion"], want)
+
+    print("methods other than POST on /mcp")
+    status, _ = post("/mcp", None, TOKEN)
+    check("GET /mcp is 405, not 404: there is no stream to open", status, 405)
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    conn.request("GET", "/mcp", headers={"Authorization": "Bearer " + TOKEN})
+    reply = conn.getresponse()
+    reply.read()
+    check("and it says what is allowed", reply.getheader("Allow"), "POST")
+    conn.request("DELETE", "/mcp", headers={"Authorization": "Bearer " + TOKEN})
+    reply = conn.getresponse()
+    reply.read()
+    check("DELETE /mcp is 405: there is no session to end", reply.status, 405)
+    conn.request("DELETE", "/mcp")
+    reply = conn.getresponse()
+    reply.read()
+    check("but only for a client with the token", reply.status, 401)
+    conn.close()
+    check("an unauthenticated GET /mcp is still 401", post("/mcp")[0], 401)
 
     status, body = post("/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, TOKEN)
     tools = json.loads(body)["result"]["tools"]
@@ -113,7 +138,7 @@ def main():
     check("an unsupported method is reported", json.loads(body)["error"]["code"], -32601)
     _, body = post("/mcp", {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
                             "params": {"name": "nope", "arguments": {}}}, TOKEN)
-    check("an unknown tool is reported", json.loads(body)["error"]["code"], -32601)
+    check("an unknown tool is invalid params", json.loads(body)["error"]["code"], -32602)
     check("an unknown path is 404", post("/nope", {"a": 1}, TOKEN)[0], 404)
 
     # No Supervisor here, so the call cannot reach Home Assistant. It must come back as
