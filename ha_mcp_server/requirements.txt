@@ -1,0 +1,7 @@
+# The add-on's Python dependencies, pinned, so the image published under a version tag
+# is the same code for everyone who installs it. The Dockerfile installs from this
+# file and CI runs the tests against it; Dependabot (pip) raises the pins. They used
+# to sit in a RUN line in the Dockerfile, where Dependabot does not look.
+websockets==17.4
+pyyaml==6.0.4
+tzdata==2026.6

@@ -13,3 +13,9 @@ updates:
       interval: monthly
     commit-message:
       prefix: "build"
+  - package-ecosystem: pip
+    directory: "/ha_mcp_server"
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "build"
