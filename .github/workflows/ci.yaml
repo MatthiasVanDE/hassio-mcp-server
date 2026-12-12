@@ -53,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: hadolint
-        uses: hadolint/hadolint-action@v3.1.0
+        uses: hadolint/hadolint-action@v3.5.0
         with:
           dockerfile: ha_mcp_server/Dockerfile
 
@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Install ruff
         run: pip install ruff
       - name: Syntax check
@@ -79,9 +79,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Install dependencies
-        run: pip install "websockets>=12" "pyyaml>=6"
+        run: pip install websockets==17.4 pyyaml==6.0.4 tzdata==2026.6
       - name: Run tests
         run: |
           python tests/test_transport.py
@@ -104,7 +104,7 @@ jobs:
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
       - name: Build
         uses: docker/build-push-action@v7
         with:

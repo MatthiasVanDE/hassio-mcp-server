@@ -8,7 +8,7 @@
 # multi-architecture manifest, one `FROM` covers both aarch64 and amd64 without a
 # build matrix. Debian slim rather than Alpine, so pip installs a normal manylinux
 # wheel instead of compiling one on a Raspberry Pi.
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # websockets is the main dependency: the REST API is reached with urllib from the
 # standard library, but Home Assistant's WebSocket API is not. That API is exactly
@@ -25,9 +25,9 @@ FROM python:3.12-slim
 # everyone who installs it -- including anyone who builds it themselves months later.
 # Dependabot raises these.
 RUN pip install --no-cache-dir \
-      websockets==17.1 \
-      tzdata==2026.4 \
-      pyyaml==6.0.3
+      websockets==17.4 \
+      tzdata==2026.6 \
+      pyyaml==6.0.4
 
 COPY server.py /server.py
 
@@ -50,7 +50,10 @@ EXPOSE 8099
 # This is what restarts the add-on when it stops answering, replacing the obsolete
 # add-on `watchdog` option. That is the difference between "it runs" and "it is in
 # production".
+#
+# Exec form, like CMD below: no shell between Docker and python3, and what hadolint
+# (DL3025) asks for since 2.15.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python3 -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8099/health', timeout=4).status == 200 else 1)"
+  CMD ["python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8099/health', timeout=4).status == 200 else 1)"]
 
 CMD ["python3", "/server.py"]
