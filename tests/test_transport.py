@@ -209,6 +209,9 @@ def main():
     m.core = lambda *a, **k: {"status": 200, "body": {"message": "API running."}}
     m.ws_cmd = lambda *a, **k: [{"id": "admin-1", "group_ids": ["system-admin"]},
                                 {"id": "guest-1", "group_ids": ["system-users"]}]
+    # The test connects from the loopback; on a real system only the Supervisor's
+    # ingress proxy (172.30.32.2) may.
+    m.INGRESS_PEERS = {"127.0.0.1"}
     ing = m.Server(("127.0.0.1", IPORT), m.IngressHandler)
     threading.Thread(target=ing.serve_forever, daemon=True).start()
     time.sleep(0.3)
@@ -236,6 +239,13 @@ def main():
     check("an unverifiable user does not see the token", TOKEN in body, False)
     check("the page still renders", status, 200)
     check("no user id at all is not an administrator", m.is_admin(""), False)
+    m.INGRESS_PEERS = {"172.30.32.2"}
+    try:
+        page("admin-1")
+        refused = None
+    except urllib.error.HTTPError as e:
+        refused = e.code
+    check("a request from anywhere but the Supervisor's proxy is refused", refused, 403)
     ing.shutdown()
 
     print("helpers")

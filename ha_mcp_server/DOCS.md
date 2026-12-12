@@ -98,8 +98,10 @@ With `read_write`, every change is still bounded:
   `!include` and `!secret` are understood), and invalid YAML is refused;
 - the file is written beside the original and renamed over it, so Home Assistant
   never reads half a file;
-- `secrets.yaml` and everything in `.storage` are never written, and login data
-  (`.storage/auth*`, `.storage/onboarding`, `.cloud`) is never read at all.
+- no `secrets.yaml` (in any directory: ESPHome keeps one too) and nothing in
+  `.storage` is ever written, and login data (`.storage/auth*`,
+  `.storage/onboarding`, `.cloud`) is never read at all. Every `secrets.yaml` is shown
+  with its values masked.
 
 ### Option: `readonly_token` (optional)
 
@@ -119,12 +121,17 @@ anything. Leave it empty to disable. A client using it:
 Anything else is refused before it reaches Home Assistant. An SSE session opened with
 the read-only token stays read-only for its lifetime.
 
-Read-only is not the same as harmless to share. It can read every entity, every
-automation, the logs, and through `ha_supervisor` `GET` the configuration of your
-add-ons — including passwords stored in their options. Downloading backups is not
-allowed, because a backup contains `secrets.yaml`. Give this token to a client you
-would trust to look around the whole house, not to someone who should see only part
-of it.
+A credential is a way to change things elsewhere, so a read-only client does not get
+one: the options of add-ons are redacted (they hold this add-on's tokens and other
+add-ons' passwords), `/addons/<slug>/options/config` is refused, any value under a key
+such as `password`, `token`, `secret` or `api_key` is redacted, this add-on's tokens are
+removed from logs, and `.storage` (where integrations keep their credentials) cannot be
+read. Downloading backups is not allowed, because a backup contains `secrets.yaml`.
+
+Read-only is still not the same as harmless to share. It can read every entity, every
+automation, the logs, and any YAML file — a password written into a YAML file instead
+of `secrets.yaml` is readable. Give this token to a client you would trust to look
+around the whole house, not to someone who should see only part of it.
 
 ### Option: `timezone` (optional)
 
@@ -287,7 +294,7 @@ Assistant state object, attributes included.
 
 | Parameter | Type | Notes |
 |---|---|---|
-| `entity_id` | string | Comma separated |
+| `entity_id` | string | **Required.** Comma separated |
 | `start` | string | ISO time, or relative: `6h`, `3d`, `2w`. Default 24 hours ago |
 | `end` | string | Same formats. Default now |
 | `hours` | number | Alternative to `start` |
@@ -296,8 +303,8 @@ Assistant state object, attributes included.
 
 Returns each entity as `{"changes": n, "history": [["2026-09-28 10:06:10", "heat"], …]}`,
 in Home Assistant's time zone — about a quarter of the size of the REST format, which
-repeats the entity id and two timestamps on every row. Without `entity_id` it falls
-back to the REST answer for everything.
+repeats the entity id and two timestamps on every row. `entity_id` is required, as it
+is in Home Assistant itself; for "everything that happened", use `ha_logbook`.
 
 State history is purged after ten days by default. For anything older, use
 `ha_statistics`.
@@ -514,9 +521,12 @@ Parameters: `slug`, and `action` — one of `info`, `logs`, `start`, `stop`, `re
 #### `ha_supervisor`
 
 Any Supervisor API call: host, OS, network, backups, the add-on store. Parameters:
-`endpoint`, `method` (default `GET`), `body_json`. A `POST` to `/core/restart`,
-`/core/rebuild` or `/host/reboot` checks the configuration first, like `ha_service`;
-`skip_config_check: true` overrides that.
+`endpoint`, `method` (default `GET`), `body_json`. A `POST` that restarts, stops or
+reboots (`/core/restart`, `/core/rebuild`, `/core/stop`, `/host/reboot`,
+`/host/shutdown`, and the older `/homeassistant/...` spellings) checks the
+configuration first, like `ha_service`; `skip_config_check: true` overrides that.
+A call that changes something waits up to 15 minutes for the Supervisor, since a
+backup or an update takes that long on a Raspberry Pi.
 
 ```json
 {"endpoint": "/backups"}
@@ -588,9 +598,9 @@ The token is the entire security boundary.
 
 - The generated token is 32 random bytes from `secrets.token_hex`. If you set one by
   hand, match that: `openssl rand -hex 32`.
-- The add-on page is on an unpublished port that only the Supervisor can reach, it is
-  never cached (`Cache-Control: no-store`), and it prints the token only for accounts
-  in the `system-admin` group.
+- The add-on page is on an unpublished port and answers only the Supervisor's ingress
+  proxy (172.30.32.2), it is never cached (`Cache-Control: no-store`), and it prints
+  the token only for accounts in the `system-admin` group.
 - **Do not expose port 8099 to the internet.** The transport is plain HTTP and the
   token would cross the network in the clear. Use a VPN, or a reverse proxy that
   terminates TLS.
@@ -598,7 +608,8 @@ The token is the entire security boundary.
   if a machine holding it is lost.
 - Give a client that only needs to look the `readonly_token` instead.
 - `file_access` stays `read_only` unless you need the model to edit YAML. Whatever it
-  is set to, login data is never read and `secrets.yaml` is only ever shown masked.
+  is set to, login data is never read and every `secrets.yaml` is only ever shown
+  masked.
 
 The add-on itself stores no Home Assistant credential. It authenticates to the core
 using the `SUPERVISOR_TOKEN` the Supervisor places in its environment, which is rotated
