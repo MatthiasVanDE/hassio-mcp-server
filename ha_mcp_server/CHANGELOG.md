@@ -4,6 +4,22 @@ All notable changes to this add-on are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 2.3.1 — 2026-12-16
+
+Lighter on memory and CPU, which matters on a Raspberry Pi with 2 GB.
+
+### Changed
+
+- **`MALLOC_ARENA_MAX=2`** in the image. Every request is answered on a new thread,
+  and glibc gave those threads their own malloc arenas, each holding on to what a
+  large answer needed long after it was freed: the process had 216 MB of address
+  space mapped for data, for about 115 MB in use. No memory leak was found; ten
+  rounds of the same heavy calls left it at 115 MB.
+- **The health check runs every two minutes instead of every thirty seconds.** Each
+  check starts a full Python interpreter (about 23 MB, 0.3 s of CPU on a Raspberry Pi
+  4), close to 2,900 times a day. A server that stops answering is still restarted,
+  now within about six minutes instead of a minute and a half.
+
 ## 2.3.0 — 2026-12-12
 
 From 26 tools to 40, plus prompts, resources and completion: nearly everything an

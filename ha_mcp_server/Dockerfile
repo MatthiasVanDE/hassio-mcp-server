@@ -29,7 +29,14 @@ RUN pip install --no-cache-dir -r /requirements.txt
 
 COPY server.py /server.py
 
-ENV PYTHONUNBUFFERED=1
+# MALLOC_ARENA_MAX: the server answers every request on a new thread, and glibc gives
+# threads their own malloc arenas. Each one keeps the memory a large answer needed long
+# after it is freed, so the add-on's footprint ratchets up to several arenas' worth --
+# on a 2 GB Raspberry Pi that is memory Home Assistant itself is short of. Two arenas
+# cap that retention; an MCP client sends few requests at once, so sharing them costs
+# no waiting worth measuring.
+ENV PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX=2
 
 # Labels the Supervisor and the add-on store read back.
 # Overridden by CI with the version from config.yaml; the default keeps a hand-built
@@ -49,9 +56,13 @@ EXPOSE 8099
 # add-on `watchdog` option. That is the difference between "it runs" and "it is in
 # production".
 #
+# Every check starts a whole Python interpreter (about 23 MB and 0.3 s of CPU on a
+# Raspberry Pi 4), so it runs every two minutes rather than every thirty seconds: a
+# hung server is still restarted within about six minutes, at a quarter of the cost.
+#
 # Exec form, like CMD below: no shell between Docker and python3, and what hadolint
 # (DL3025) asks for since 2.15.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=2m --timeout=5s --start-period=10s --retries=3 \
   CMD ["python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8099/health', timeout=4).status == 200 else 1)"]
 
 CMD ["python3", "/server.py"]
