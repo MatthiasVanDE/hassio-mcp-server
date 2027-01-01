@@ -3,5 +3,5 @@
 # file and CI runs the tests against it; Dependabot (pip) raises the pins. They used
 # to sit in a RUN line in the Dockerfile, where Dependabot does not look.
 websockets==17.4
-pyyaml==6.0.4
+pyyaml==6.0.5
 tzdata==2026.6
