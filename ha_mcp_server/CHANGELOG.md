@@ -4,6 +4,20 @@ All notable changes to this add-on are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 2.3.2 — 2027-01-02
+
+A dependency update; the add-on itself is unchanged.
+
+### Security
+
+- **pyyaml 6.0.5** (was 6.0.4) limits how long a base-60 integer (`1:30:45`) may be,
+  which closes CVE-2026-142207. The add-on uses pyyaml only to check a YAML file
+  before writing it and to mask `secrets.yaml`, so the exposure was small.
+
+### Fixed
+
+- pyyaml 6.0.5 also repairs regressions in merge keys (`<<:`) that came with 6.0.4.
+
 ## 2.3.1 — 2026-12-16
 
 Lighter on memory and CPU, which matters on a Raspberry Pi with 2 GB.
