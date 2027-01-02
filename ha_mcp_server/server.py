@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 SUPERVISOR = os.environ.get("SUPERVISOR_TOKEN", "")
 CORE_REST = "http://supervisor/core/api"
 CORE_WS = "ws://supervisor/core/websocket"
